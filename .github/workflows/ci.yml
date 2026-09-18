@@ -7,6 +7,9 @@ concurrency:
 on:
   pull_request:
     branches: ["**"]
+    # ready_for_review is not a default type. It is listed so the kmp-pin job
+    # re-runs, and enforces, the moment a draft PR is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -197,6 +200,42 @@ jobs:
           ./gradlew :app:assembleGmsRelease -PONESIGNAL_APP_ID=00000000-0000-0000-0000-000000000000 --console=plain
           ./gradlew :app:assembleHuaweiRelease -PONESIGNAL_APP_ID=00000000-0000-0000-0000-000000000000 --console=plain
 
+  # The shared :kmp module refuses to publish unless the submodule sits exactly on
+  # a vX.Y.Z tag (verifyLoggerKmpProvenance in OneSignal-KMP-SDK/kmp/build.gradle).
+  # That gate only runs with publish tasks, so without this job a branch-tip pin
+  # passes CI and fails at release time.
+  kmp-pin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "[Checkout] Repo"
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: "[Submodule] OneSignal-KMP-SDK is pinned to a release tag"
+        env:
+          # Draft PRs cannot be merged, so a branch-tip pin only warns there. Every
+          # other run enforces, including the one when the PR is marked ready.
+          ENFORCE: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true }}
+        run: |
+          PIN=$(git rev-parse HEAD:OneSignal-KMP-SDK)
+          # actions/checkout clones the submodule shallow and without tag refs.
+          git -C OneSignal-KMP-SDK fetch --tags --force
+          # Same describe form and pattern as the Gradle gate. A bare tag passes,
+          # while `v0.4.0-1-gee61d46` (one commit past a tag) or a bare SHA does not.
+          DESCRIBE=$(git -C OneSignal-KMP-SDK describe --tags --always "$PIN")
+          echo "OneSignal-KMP-SDK pin $PIN describes as '$DESCRIBE'"
+          if [[ "$DESCRIBE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Pinned to KMP release tag $DESCRIBE"
+            exit 0
+          fi
+          MESSAGE="OneSignal-KMP-SDK is pinned to '$DESCRIBE', not a vX.Y.Z release tag, so the release publish would refuse it."
+          MESSAGE="$MESSAGE Either run the Release workflow in OneSignal-KMP-SDK to tag this commit and bump the pin, or re-point the pin to an existing tag: git -C OneSignal-KMP-SDK checkout vX.Y.Z && git add OneSignal-KMP-SDK"
+          if [ "$ENFORCE" = "true" ]; then
+            echo "::error::$MESSAGE"
+            exit 1
+          fi
+          echo "::warning::$MESSAGE This PR is a draft, so the check only warns."
+
   # Keep the existing required check stable while the workloads run independently.
   build:
     if: always()
@@ -204,6 +243,7 @@ jobs:
       - code-quality
       - test
       - demo-build
+      - kmp-pin
     runs-on: ubuntu-latest
     steps:
       - name: Verify parallel jobs
@@ -211,10 +251,12 @@ jobs:
           CODE_QUALITY_RESULT: ${{ needs.code-quality.result }}
           TEST_RESULT: ${{ needs.test.result }}
           DEMO_BUILD_RESULT: ${{ needs.demo-build.result }}
+          KMP_PIN_RESULT: ${{ needs.kmp-pin.result }}
         run: |
           if [ "$CODE_QUALITY_RESULT" != "success" ] ||
              [ "$TEST_RESULT" != "success" ] ||
-             [ "$DEMO_BUILD_RESULT" != "success" ]; then
+             [ "$DEMO_BUILD_RESULT" != "success" ] ||
+             [ "$KMP_PIN_RESULT" != "success" ]; then
             echo "One or more required jobs failed or were cancelled."
             exit 1
           fi
