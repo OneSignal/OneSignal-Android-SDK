@@ -216,7 +216,15 @@ class NotificationIngressTests : FunSpec({
         }
     }
 
-    test("unconfirmed restore enqueue fails the handoff and can be retried") {
+    // SDK-5675: in 5.11.0 a restore enqueue that WorkManager did not confirm within the timeout
+    // threw, the same as a failed enqueue. The handoff then stayed open until the 8 s broadcast
+    // deadline and logged "Exception in suspendifyOnIngress" at ERROR, about 880 rows a day in
+    // production, almost all from BootUpReceiver in the background. A slow confirmation is not a
+    // failure. WorkManager is still processing the request, so the handoff has to return normally and
+    // let the receiver finish. The retry flag is still cleared, so the next restore caller in this
+    // process (the next boot handoff, or the app gaining focus) enqueues again. The second call
+    // below proves that.
+    test("unconfirmed restore enqueue completes the handoff and can be retried") {
         val workManager = mockk<WorkManager>()
         val pending = SettableFuture.create<Operation.State.SUCCESS>()
         val succeeded = SettableFuture.create<Operation.State.SUCCESS>().apply { set(Operation.SUCCESS) }
@@ -233,7 +241,8 @@ class NotificationIngressTests : FunSpec({
         NotificationIngress.enqueueTimeoutMs = 50
 
         try {
-            shouldThrow<IllegalStateException> { NotificationIngress.enqueueRestore(context) }
+            // Must not throw. A throw here is what held the broadcast open in 5.11.0.
+            NotificationIngress.enqueueRestore(context)
             NotificationIngress.enqueueRestore(context)
 
             verify(exactly = 2) { workManager.enqueueUniqueWork(any(), any(), any<OneTimeWorkRequest>()) }
