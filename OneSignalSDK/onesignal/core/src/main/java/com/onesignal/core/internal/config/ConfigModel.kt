@@ -440,7 +440,7 @@ class ConfigModel : Model() {
 
     companion object {
         const val DEFAULT_TIMEOUT_MS = 60_000L
-        const val DEFAULT_SESSION_HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000L
+        const val DEFAULT_SESSION_HEARTBEAT_INTERVAL_MS = 3 * 60 * 1000L
 
         /**
          * Compares [ModelChangedArgs.path] so a nested model property with the same
