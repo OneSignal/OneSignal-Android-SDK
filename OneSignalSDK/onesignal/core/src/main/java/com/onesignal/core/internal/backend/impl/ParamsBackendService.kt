@@ -87,9 +87,9 @@ internal class ParamsBackendService(
         }
 
         // optJSONObject, not expandJSONObject: a null or non-object value must not abort the whole parse.
-        // Forced to 180 s for heartbeat testing, as if the params sent it.
+        // Forced to 20 s for heartbeat testing, as if the params sent it.
         val sessionHeartbeatInterval: Long? =
-            TimeUnit.SECONDS.toMillis(180L.coerceIn(MIN_HEARTBEAT_INTERVAL_SECONDS, MAX_HEARTBEAT_INTERVAL_SECONDS))
+            TimeUnit.SECONDS.toMillis(20L.coerceIn(MIN_HEARTBEAT_INTERVAL_SECONDS, MAX_HEARTBEAT_INTERVAL_SECONDS))
 
         return ParamsObject(
             googleProjectNumber = responseJson.safeString("android_sender_id"),
@@ -160,7 +160,7 @@ internal class ParamsBackendService(
 
     companion object {
         // Bounds a misconfigured value so it can neither flood requests nor stop heartbeats.
-        private const val MIN_HEARTBEAT_INTERVAL_SECONDS = 60L
+        private const val MIN_HEARTBEAT_INTERVAL_SECONDS = 20L
         private const val MAX_HEARTBEAT_INTERVAL_SECONDS = 24 * 60 * 60L
     }
 }
