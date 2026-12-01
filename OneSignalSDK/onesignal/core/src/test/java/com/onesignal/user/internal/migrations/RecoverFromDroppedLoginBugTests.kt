@@ -47,7 +47,6 @@ private class Mocks {
                 ExecutorMocks.getNewRecordState(configModelStore),
                 JwtTokenStore(MockPreferencesService()),
                 CoreInternalMocks.identityVerificationService(),
-                mockk { every { isInForeground } returns true },
             ),
         )
 
