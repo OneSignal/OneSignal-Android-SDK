@@ -109,8 +109,8 @@ class LoginUserOperation() : Operation(LoginUserOperationExecutor.LOGIN_USER) {
         this.onesignalId = onesignalId
         this.externalId = externalId
         this.existingOnesignalId = existingOneSignalId
-        profileLogin = profile != null
         if (profile != null) {
+            profileLogin = true
             this.email = profile.email?.takeIf { it.isNotBlank() }
             this.sms = profile.sms?.takeIf { it.isNotBlank() }
             this.emailEnabled = profile.emailEnabled

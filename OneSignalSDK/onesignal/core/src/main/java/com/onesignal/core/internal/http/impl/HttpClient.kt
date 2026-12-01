@@ -193,7 +193,7 @@ internal class HttpClient(
                     }
 
                     headers?.rywToken?.let {
-                        con.setRequestProperty("OneSignal-RYW-Token", it.toString())
+                        con.setRequestProperty("OneSignal-RYW-Token", it)
                     }
 
                     headers?.retryCount?.let {

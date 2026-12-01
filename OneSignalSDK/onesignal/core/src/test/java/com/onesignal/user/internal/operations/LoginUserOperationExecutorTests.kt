@@ -1230,10 +1230,22 @@ class LoginUserOperationExecutorTests : FunSpec({
         }
 
         val identityBackend = mockk<IUserBackendService>()
-        coEvery { identityBackend.createUser(any(), any(), any(), any()) } returns
+        coEvery { identityBackend.createUser(any(), any(), any(), any(), any(), any()) } returns
             CreateUserResponse(mapOf(IdentityConstants.ONESIGNAL_ID to remoteOneSignalId), PropertiesObject(), listOf())
         profileExecutor(identityBackend).execute(
-            listOf(LoginUserOperation(appId, localOneSignalId, "externalId", null)),
+            listOf(
+                LoginUserOperation(appId, localOneSignalId, "externalId", null),
+                CreateSubscriptionOperation(
+                    appId,
+                    localOneSignalId,
+                    "externalId",
+                    localSubscriptionId2,
+                    SubscriptionType.EMAIL,
+                    true,
+                    "name@company.com",
+                    SubscriptionStatus.SUBSCRIBED,
+                ),
+            ),
         )
         coVerify(exactly = 1) {
             identityBackend.createUser(any(), any(), any(), any(), any(), null)
@@ -2407,8 +2419,12 @@ class LoginUserOperationExecutorTests : FunSpec({
         composite.profileLogin shouldBe true
 
         identity.mergeProfileFrom(composite)
-
         identity.profileLogin shouldBe true
+
+        val reverseIdentity = LoginUserOperation(appId, localOneSignalId, "externalId", null)
+        val reverseComposite = LoginUserOperation(appId, localOneSignalId, "externalId", null, OneSignalUserProfile())
+        reverseComposite.mergeProfileFrom(reverseIdentity)
+        reverseComposite.profileLogin shouldBe true
     }
 
     test("create user logs a missing local model at ERROR only for the current push subscription") {
