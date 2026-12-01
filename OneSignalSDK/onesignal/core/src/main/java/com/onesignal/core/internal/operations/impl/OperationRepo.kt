@@ -3,6 +3,7 @@ package com.onesignal.core.internal.operations.impl
 import com.onesignal.common.IDManager
 import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
+import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
@@ -28,6 +29,7 @@ import kotlinx.coroutines.newSingleThreadContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
@@ -41,7 +43,7 @@ internal class OperationRepo(
     private val _newRecordState: NewRecordsState,
     private val _jwtTokenStore: JwtTokenStore,
     private val _identityVerificationService: IdentityVerificationService,
-) : IOperationRepo, IStartableService {
+) : IOperationRepo, IStartableService, IBackgroundService {
 
     internal class OperationQueueItem(
         val operation: Operation,
@@ -111,12 +113,76 @@ internal class OperationRepo(
     // Guarded by queue. Set by a force that lands while ops are out of the queue executing.
     private var forcedDuringExecute = false
 
+    // When true, processQueueForever may start HTTP while the app is backgrounded because
+    // SyncJobService is holding the process via backgroundRun().
+    private val backgroundExecutionHold = AtomicBoolean(false)
+    private val drainLock = Any()
+    private var drainCompletion: CompletableDeferred<Unit>? = null
+
+    // Defaults to foreground so tests and pre-bind startup still execute. Wired from
+    // OperationRetryTrigger to the live IApplicationService.isInForeground.
+    @Volatile
+    private var isInForeground: () -> Boolean = { true }
+
     internal var jitter: () -> Double = { Random.nextDouble(MIN_JITTER, 1.0) }
+
+    internal fun bindIsInForeground(isInForeground: () -> Boolean) {
+        this.isInForeground = isInForeground
+    }
 
     private val initialized = CompletableDeferred<Unit>()
 
     override suspend fun awaitInitialized() {
         initialized.await()
+    }
+
+    /**
+     * Ask SyncJob to wake when there is queued work. BackgroundManager clamps delays below
+     * 5s up to 5s, which matches the default opRepoExecutionInterval batching window.
+     */
+    override val scheduleBackgroundRunIn: Long?
+        get() {
+            val now = _time.elapsedRealtimeMillis
+            return synchronized(queue) {
+                if (queue.isEmpty()) {
+                    null
+                } else {
+                    val nextRetryAt = queue.map { it.retryAt }.filter { it > now }.minOrNull()
+                    if (nextRetryAt == null) {
+                        0L
+                    } else if (queue.any { it.retryAt <= now }) {
+                        0L
+                    } else {
+                        nextRetryAt - now
+                    }
+                }
+            }
+        }
+
+    /**
+     * Drain due ops while SyncJob holds the process. The forever loop is the only execute
+     * path; this arms a hold, force-wakes it, and waits until it has nothing left to run.
+     */
+    override suspend fun backgroundRun() {
+        awaitInitialized()
+        if (!hasQueuedOperations()) return
+
+        backgroundExecutionHold.set(true)
+        val finished = CompletableDeferred<Unit>()
+        synchronized(drainLock) {
+            drainCompletion = finished
+        }
+        try {
+            waiter.wake(LoopWaiterMessage(force = true))
+            val timeoutMs = _configModelStore.model.opRepoAwaitTimeout
+            withTimeoutOrNull(timeoutMs) { finished.await() }
+                ?: Logging.warn("OperationRepo.backgroundRun timed out after $timeoutMs ms")
+        } finally {
+            synchronized(drainLock) {
+                drainCompletion = null
+            }
+            backgroundExecutionHold.set(false)
+        }
     }
 
     /** *** Buckets ***
@@ -315,10 +381,13 @@ internal class OperationRepo(
     private suspend fun processQueueForever() {
         waitForNewOperationAndExecutionInterval()
         enqueueIntoBucket++
-        while (true) {
-            if (paused) {
-                Logging.debug("OperationRepo is paused")
-                return
+        while (!paused) {
+            // Do not start HTTP on the daemon thread while backgrounded unless SyncJob holds us.
+            if (!awaitExecutionAllowedIfNeeded()) {
+                completeDrainIfRequested()
+                waitForNewOperationAndExecutionInterval()
+                enqueueIntoBucket++
+                continue
             }
 
             val ops = getNextOps(executeBucket)
@@ -333,10 +402,46 @@ internal class OperationRepo(
                 // that woke us) to be enqueued before we pull from the queue.
                 delay(_configModelStore.model.opRepoPostWakeDelay)
             } else {
+                completeDrainIfRequested()
                 waitForNewOperationAndExecutionInterval()
                 enqueueIntoBucket++
             }
         }
+        Logging.debug("OperationRepo is paused")
+    }
+
+    private fun isExecutionAllowed(): Boolean {
+        return isInForeground() || backgroundExecutionHold.get()
+    }
+
+    private fun hasQueuedOperations(): Boolean {
+        return synchronized(queue) { queue.isNotEmpty() }
+    }
+
+    private fun isDrainRequested(): Boolean {
+        return synchronized(drainLock) { drainCompletion != null }
+    }
+
+    /**
+     * @return false when backgrounded with nothing to run, so the caller should wait for work.
+     */
+    private suspend fun awaitExecutionAllowedIfNeeded(): Boolean {
+        if (isExecutionAllowed()) return true
+        if (!hasQueuedOperations() && !isDrainRequested()) return false
+        while (!isExecutionAllowed()) {
+            waiter.waitForWake()
+        }
+        return true
+    }
+
+    private fun completeDrainIfRequested() {
+        val waiter =
+            synchronized(drainLock) {
+                val current = drainCompletion
+                drainCompletion = null
+                current
+            }
+        waiter?.complete(Unit)
     }
 
     override fun forceExecuteOperations() {

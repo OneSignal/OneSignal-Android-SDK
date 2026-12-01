@@ -3,7 +3,6 @@ package com.onesignal.core.internal.operations.impl
 import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.device.IConnectivityMonitor
-import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.startup.IStartableService
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -13,11 +12,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class OperationRetryTrigger(
     private val applicationService: IApplicationService,
     private val connectivityMonitor: IConnectivityMonitor,
-    private val operationRepo: IOperationRepo,
+    private val operationRepo: OperationRepo,
 ) : IStartableService, IApplicationLifecycleHandler {
     private val monitoring = AtomicBoolean(false)
 
     override fun start() {
+        operationRepo.bindIsInForeground { applicationService.isInForeground }
         applicationService.addApplicationLifecycleHandler(this)
     }
 

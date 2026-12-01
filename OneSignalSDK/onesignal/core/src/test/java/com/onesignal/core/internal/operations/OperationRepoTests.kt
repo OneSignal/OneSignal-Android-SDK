@@ -25,6 +25,7 @@ import com.onesignal.user.internal.subscriptions.SubscriptionType
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.ints.shouldBeGreaterThan
 import io.kotest.matchers.ints.shouldBeLessThan
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.mockk.CapturingSlot
 import io.mockk.coEvery
@@ -46,6 +47,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Mocks used by every test in this file
 private class Mocks {
@@ -84,6 +86,8 @@ private class Mocks {
 
     var identityVerificationService = CoreInternalMocks.identityVerificationService()
 
+    val inForeground = AtomicBoolean(true)
+
     val operationRepo: OperationRepo by lazy {
         spyk(
             OperationRepo(
@@ -96,7 +100,7 @@ private class Mocks {
                 identityVerificationService,
             ),
             recordPrivateCalls = true,
-        )
+        ).also { it.bindIsInForeground { inForeground.get() } }
     }
 }
 
@@ -1648,6 +1652,62 @@ class OperationRepoTests : FunSpec({
         invalidatedFired shouldBe false
         // Default behavior: drop the op.
         verify(exactly = 1) { mocks.operationModelStore.remove(opId) }
+    }
+
+    test("scheduleBackgroundRunIn is null when the queue is empty") {
+        val mocks = Mocks()
+        mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+    }
+
+    test("scheduleBackgroundRunIn is 0 when the queue has due work") {
+        val mocks = Mocks()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        mocks.operationRepo.scheduleBackgroundRunIn shouldBe 0L
+    }
+
+    test("backgrounded repo does not execute until backgroundRun holds the process") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.opRepoExecutionInterval = 10
+        mocks.inForeground.set(false)
+        val executed = CompletableDeferred<Unit>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executed.complete(Unit)
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+
+        withTimeoutOrNull(200) { executed.await() }.shouldBeNull()
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+
+        mocks.operationRepo.backgroundRun()
+
+        withTimeoutOrNull(1_000) { executed.await() } shouldBe Unit
+        coVerify(atLeast = 1) { mocks.executor.execute(any()) }
+    }
+
+    test("foregrounding after a background wait allows execution without backgroundRun") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.opRepoExecutionInterval = 10
+        mocks.inForeground.set(false)
+        val executed = CompletableDeferred<Unit>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executed.complete(Unit)
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        withTimeoutOrNull(100) { executed.await() }.shouldBeNull()
+
+        mocks.inForeground.set(true)
+        mocks.operationRepo.forceExecuteOperations()
+
+        withTimeoutOrNull(1_000) { executed.await() } shouldBe Unit
     }
 }) {
     companion object {
