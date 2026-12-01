@@ -40,7 +40,6 @@ import com.onesignal.example.ui.theme.OsInk
 import com.onesignal.example.ui.theme.OsNeutralBackground
 import com.onesignal.example.ui.theme.OsPrimary
 
-/** Primary is filled red; Secondary is outlined with a dark label. */
 enum class ButtonStyle { Primary, Secondary }
 
 data class GridAction(

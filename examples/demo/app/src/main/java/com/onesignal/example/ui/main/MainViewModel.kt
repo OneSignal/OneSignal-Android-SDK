@@ -297,31 +297,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
     }
 
     fun loginUserWithProfile(request: CompositeLoginRequest) {
+        val context = getApplication<Application>()
         val externalUserId = request.externalId
-        val jwtToken = request.jwt
+        val previousExternalUserId = _externalUserId.value
+        val previousJwt = SharedPreferenceUtil.getCachedJwtToken(context)
+
+        // This login returns only after the user switch, so onUserStateChange fetches before it does.
+        // Cache the new identity first so that fetch signs as the new user.
+        SharedPreferenceUtil.cacheUserExternalUserId(context, externalUserId)
+        SharedPreferenceUtil.cacheJwtToken(context, request.jwt)
+        _externalUserId.value = externalUserId
+        resetLanguagePicker()
+        aliasesList.clear()
+        tagsList.clear()
+        emailsList.clear()
+        smsNumbersList.clear()
+        triggersList.clear()
+        refreshAliases()
+        refreshTags()
+        refreshEmails()
+        refreshSmsNumbers()
+        refreshTriggers()
         _isLoading.value = true
+
         viewModelScope.launch(Dispatchers.IO) {
             val result = repository.loginUserWithProfile(request)
             withContext(Dispatchers.Main) {
-                if (result.isSuccess) {
-                    SharedPreferenceUtil.cacheUserExternalUserId(getApplication(), externalUserId)
-                    SharedPreferenceUtil.cacheJwtToken(getApplication(), jwtToken)
-                    _externalUserId.value = externalUserId
-                    resetLanguagePicker()
-                    aliasesList.clear()
-                    emailsList.clear()
-                    smsNumbersList.clear()
-                    triggersList.clear()
-                    refreshAliases()
-                    refreshEmails()
-                    refreshSmsNumbers()
-                    refreshTriggers()
-                    loadExistingTags()
-                    refreshPushSubscription()
-                } else {
+                if (!result.isSuccess) {
                     DemoLog.e("Composite login failed: ${result.error}")
+                    if (OneSignal.User.externalId != externalUserId) {
+                        SharedPreferenceUtil.cacheUserExternalUserId(context, previousExternalUserId.orEmpty())
+                        SharedPreferenceUtil.cacheJwtToken(context, previousJwt)
+                        _externalUserId.value = previousExternalUserId
+                    }
                 }
-                _isLoading.value = false
+                refreshPushSubscription()
+                // Supersedes the observer's fetch, and covers a login that didn't switch users.
+                fetchUserDataFromApi()
             }
         }
     }

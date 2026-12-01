@@ -68,7 +68,6 @@ fun CardRow(
     }
 }
 
-/** A read-only value with an optional copy button. A null or blank value shows "—". */
 @Composable
 fun CardKvRow(
     label: String,
