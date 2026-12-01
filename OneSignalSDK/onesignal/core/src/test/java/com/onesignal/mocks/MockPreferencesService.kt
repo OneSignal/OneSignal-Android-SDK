@@ -78,4 +78,10 @@ internal class MockPreferencesService(map: Map<String, Any?>? = null) : IPrefere
     ) {
         map[key] = value
     }
+
+    override fun saveStringNow(
+        store: String,
+        key: String,
+        value: String?,
+    ) = saveString(store, key, value)
 }

@@ -12,6 +12,9 @@ import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.Operation
+import com.onesignal.core.internal.preferences.IPreferencesService
+import com.onesignal.core.internal.preferences.PreferenceSessionKeys
+import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.core.internal.time.ITime
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
@@ -153,6 +156,7 @@ private class Mocks(
     /** Creates the queue has stored, which a test clearing [enqueued] doesn't forget. */
     val storedCreates = mutableSetOf<String>()
     val flushed = mutableListOf<Operation>()
+    val preferencesService: IPreferencesService = spyk(MockPreferencesService())
     val operationRepo: IOperationRepo =
         mockk<IOperationRepo>().also {
             every { it.enqueue(any(), any()) } answers {
@@ -186,6 +190,7 @@ private class Mocks(
             featureManager,
             identityModelStore,
             operationRepo,
+            preferencesService,
         ).also { it.launchHeartbeat = ::launchInHeartbeatScope }
 
     var heartbeatJob: Job? = null
@@ -211,6 +216,7 @@ private class Mocks(
 }
 
 private const val MINUTE_MS = 60_000L
+private const val LAST_UNFOCUS_KEY = PreferenceSessionKeys.PREFS_OS_SESSION_LAST_UNFOCUS
 private const val HEARTBEAT_MS = 30 * MINUTE_MS
 
 class SessionServiceTests : FunSpec({
@@ -1555,6 +1561,90 @@ class SessionServiceTests : FunSpec({
         mocks.enqueued.filterIsInstance<CreateSessionOperation>().size shouldBe 1
     }
 
+    test("unfocus saves its time right away") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(10 * MINUTE_MS)
+        mocks.currentTime += 10 * MINUTE_MS
+        val unfocusElapsed = mocks.time.elapsedRealtimeMillis
+
+        // When
+        sessionService.onUnfocused()
+
+        // Then
+        verify { mocks.preferencesService.saveStringNow(PreferenceStores.SESSION, LAST_UNFOCUS_KEY, "${mocks.currentTime},$unfocusElapsed") }
+    }
+
+    test("cold start after a kill before the unfocus was saved ends with the visit's duration and unfocus time") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        val focusElapsed = 5_000L
+        mocks.sessionModelStore {
+            it.isValid = true
+            it.usesSessionsApi = true
+            it.localSessionId = "local-session-id"
+            it.appId = "app-id"
+            it.onesignalId = Mocks.ONESIGNAL_ID
+            it.subscriptionId = Mocks.SUBSCRIPTION_ID
+            it.startTime = focusTime - 20 * MINUTE_MS
+            it.activeDuration = 5 * MINUTE_MS
+            it.unfocusTime = focusTime - 15 * MINUTE_MS
+            it.focusTime = focusTime
+            it.focusElapsedRealtime = focusElapsed
+        }
+        val unfocusTime = focusTime + 10 * MINUTE_MS
+        mocks.preferencesService.saveString(PreferenceStores.SESSION, LAST_UNFOCUS_KEY, "$unfocusTime,${focusElapsed + 10 * MINUTE_MS}")
+        mocks.currentTime = unfocusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 15 * MINUTE_MS
+        end.endTime shouldBe unfocusTime
+    }
+
+    test("cold start ignores a saved unfocus from before the session's last focus") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        mocks.sessionModelStore {
+            it.isValid = true
+            it.usesSessionsApi = true
+            it.localSessionId = "local-session-id"
+            it.appId = "app-id"
+            it.onesignalId = Mocks.ONESIGNAL_ID
+            it.subscriptionId = Mocks.SUBSCRIPTION_ID
+            it.activeDuration = 5 * MINUTE_MS
+            it.unfocusTime = focusTime - MINUTE_MS
+            it.focusTime = focusTime
+            it.focusElapsedRealtime = 5_000L
+        }
+        mocks.preferencesService.saveString(PreferenceStores.SESSION, LAST_UNFOCUS_KEY, "${focusTime - MINUTE_MS},1000")
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 5 * MINUTE_MS
+        end.endTime shouldBe focusTime
+    }
+
     test("unfocus sends no checkpoint when the duration has not grown by a whole second") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
@@ -1617,6 +1707,7 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
+                mocks.preferencesService,
             ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
         mocks.enqueued.clear()
         restarted.bootstrap()
@@ -1672,6 +1763,7 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
+                mocks.preferencesService,
             ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
         mocks.enqueued.clear()
         restarted.bootstrap()
@@ -1707,6 +1799,7 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
+                mocks.preferencesService,
             ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
         mocks.enqueued.clear()
         restarted.bootstrap()

@@ -13,6 +13,10 @@ import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 internal class PreferencesService(
     private val _applicationService: IApplicationService,
@@ -22,8 +26,20 @@ internal class PreferencesService(
         mapOf(
             PreferenceStores.ONESIGNAL to mutableMapOf(),
             PreferenceStores.PLAYER_PURCHASES to mutableMapOf(),
+            PreferenceStores.SESSION to mutableMapOf(),
         )
     private val waiter = Waiter()
+
+    // Its own thread, so an immediate write doesn't wait behind the shared IO pool or the main thread.
+    private val immediateWriter =
+        ThreadPoolExecutor(
+            1,
+            1,
+            IMMEDIATE_WRITER_KEEP_ALIVE_MS,
+            TimeUnit.MILLISECONDS,
+            LinkedBlockingQueue<Runnable>(),
+            ThreadFactory { Thread(it, "OneSignal-PrefsWriter") },
+        ).apply { allowCoreThreadTimeOut(true) }
 
     // Throttles missing appContext warnings so we don't spam logs from the background loop.
     @Volatile
@@ -112,6 +128,26 @@ internal class PreferencesService(
         key: String,
         value: Set<String>?,
     ) = save(store, key, value)
+
+    override fun saveStringNow(
+        store: String,
+        key: String,
+        value: String?,
+    ) {
+        if (!prefsToApply.containsKey(store)) {
+            throw Exception("Store not found: $store")
+        }
+
+        immediateWriter.execute {
+            val prefs = getSharedPrefsByName(store)
+            if (prefs == null) {
+                save(store, key, value)
+                return@execute
+            }
+            // apply() can wait hundreds of milliseconds before writing to disk.
+            prefs.edit().putString(key, value).commit()
+        }
+    }
 
     private fun get(
         store: String,
@@ -256,5 +292,6 @@ internal class PreferencesService(
 
     companion object {
         private const val WRITE_CALL_DELAY_TO_BUFFER_MS = 200
+        private const val IMMEDIATE_WRITER_KEEP_ALIVE_MS = 1_000L
     }
 }

@@ -15,6 +15,9 @@ import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.operations.IOperationRepo
+import com.onesignal.core.internal.preferences.IPreferencesService
+import com.onesignal.core.internal.preferences.PreferenceSessionKeys
+import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.core.internal.startup.IBootstrapService
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.core.internal.time.ITime
@@ -70,7 +73,7 @@ import kotlin.reflect.KMutableProperty1
  * and regaining it while in the foreground counts as a focus. A session that started without
  * consent was never reported, so it starts over once consent is given.
  */
-@Suppress("TooManyFunctions")
+@Suppress("TooManyFunctions", "LongParameterList")
 internal class SessionService(
     private val applicationService: IApplicationService,
     private val configModelStore: ConfigModelStore,
@@ -79,6 +82,7 @@ internal class SessionService(
     private val featureManager: IFeatureManager,
     private val identityModelStore: IdentityModelStore,
     private val operationRepo: IOperationRepo,
+    private val preferencesService: IPreferencesService,
 ) : ISessionService, IBootstrapService, IStartableService, IBackgroundService, IApplicationLifecycleHandler {
     // Not a constructor parameter, since the service container can only inject registered services.
     // Tests replace it with a test dispatcher so the end send stays on the virtual clock.
@@ -307,6 +311,7 @@ internal class SessionService(
                 // This can happen when SyncJobService races with
                 // an in-flight initWithContext that has not yet reached bootstrapServices().
                 val session = this.session?.takeIf { it.isValid } ?: return null
+                recordUnsavedUnfocus(session)
                 val activeDuration = session.activeDuration
                 Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
 
@@ -615,10 +620,54 @@ internal class SessionService(
         // Capture on the caller's thread so activeDuration is unaffected by dispatcher latency.
         val unfocusTimeMs = time.currentTimeMillis
         val unfocusElapsedMs = time.elapsedRealtimeMillis
+        saveLastUnfocus(unfocusTimeMs, unfocusElapsedMs)
         runOnSerialIO {
             handleOnUnfocused(unfocusTimeMs, unfocusElapsedMs)
             sendCheckpoint()
         }
+    }
+
+    /**
+     * Swiping the app away from recents can kill it within milliseconds of the unfocus, before the
+     * serial IO lane records it or the session's buffered save lands. Written right away and apart
+     * from the session, so the next launch can still end the session with this visit.
+     */
+    private fun saveLastUnfocus(
+        unfocusTimeMs: Long,
+        unfocusElapsedMs: Long,
+    ) {
+        // Time without consent is not counted.
+        if (config?.isAwaitingConsent == true) return
+        preferencesService.saveStringNow(
+            PreferenceStores.SESSION,
+            PreferenceSessionKeys.PREFS_OS_SESSION_LAST_UNFOCUS,
+            "$unfocusTimeMs,$unfocusElapsedMs",
+        )
+    }
+
+    /** Adds the last visit if the app was killed after the unfocus but before the session saved it. */
+    private fun recordUnsavedUnfocus(session: SessionModel) {
+        val savedUnfocus =
+            preferencesService
+                .getString(PreferenceStores.SESSION, PreferenceSessionKeys.PREFS_OS_SESSION_LAST_UNFOCUS)
+                ?.split(',')
+                ?.mapNotNull { it.toLongOrNull() }
+                ?.takeIf { it.size == 2 }
+                ?: return
+        val (unfocusTimeMs, unfocusElapsedMs) = savedUnfocus
+        // A visit is recorded when the unfocus time is at or after its focus time.
+        val isRecorded = (session.unfocusTime ?: Long.MIN_VALUE) >= session.focusTime
+        // An unfocus before the saved focus belongs to an earlier visit.
+        if (isRecorded || unfocusTimeMs < session.focusTime) return
+        val dt =
+            if (session.usesSessionsApi) {
+                session.focusDurationAt(unfocusElapsedMs)
+            } else {
+                unfocusTimeMs - session.focusTime
+            }
+        Logging.debug("SessionService: adding time $dt from an unfocus the session didn't save")
+        session.activeDuration += dt
+        session.unfocusTime = unfocusTimeMs
     }
 
     private fun sendCheckpoint() {
