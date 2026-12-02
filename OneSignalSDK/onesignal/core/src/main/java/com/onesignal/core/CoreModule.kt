@@ -98,6 +98,7 @@ internal class CoreModule : IModule {
         // Operations
         builder.register<OperationModelStore>().provides<OperationModelStore>()
         builder.register<OperationRepo>()
+            .provides<OperationRepo>()
             .provides<IOperationRepo>()
             .provides<IBackgroundService>()
             .provides<IStartableService>()
