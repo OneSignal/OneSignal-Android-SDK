@@ -139,6 +139,13 @@ internal class OperationRepo(
         this.holdBackgroundHttp = enabled
     }
 
+    @Volatile
+    private var requestBackgroundSchedule: () -> Unit = {}
+
+    internal fun bindRequestBackgroundSchedule(request: () -> Unit) {
+        this.requestBackgroundSchedule = request
+    }
+
     private val initialized = CompletableDeferred<Unit>()
 
     override suspend fun awaitInitialized() {
@@ -152,20 +159,17 @@ internal class OperationRepo(
      */
     override val scheduleBackgroundRunIn: Long?
         get() {
-            if (!holdBackgroundHttp()) return null
+            if (!holdBackgroundHttp() || paused) return null
+            // getNextOps returns nothing until identity verification resolves, so a run would be a no-op.
+            if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) return null
             val now = _time.elapsedRealtimeMillis
+            val newCodePathsRun = _identityVerificationService.newCodePathsRun
+            val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
             return synchronized(queue) {
-                if (queue.isEmpty()) {
-                    null
+                if (findStartingOp(now, null, newCodePathsRun, ivBehaviorActive) != null) {
+                    0L
                 } else {
-                    val nextRetryAt = queue.map { it.retryAt }.filter { it > now }.minOrNull()
-                    if (nextRetryAt == null) {
-                        0L
-                    } else if (queue.any { it.retryAt <= now }) {
-                        0L
-                    } else {
-                        nextRetryAt - now
-                    }
+                    queue.map { it.retryAt }.filter { it > now }.minOrNull()?.minus(now)
                 }
             }
         }
@@ -384,6 +388,7 @@ internal class OperationRepo(
             }
         }
 
+        if (holdBackgroundHttp() && !isInForeground()) requestBackgroundSchedule()
         waiter.wake(LoopWaiterMessage(flush, 0))
     }
 
@@ -397,7 +402,6 @@ internal class OperationRepo(
         while (!paused) {
             // Do not start HTTP on the daemon thread while backgrounded unless SyncJob holds us.
             if (!awaitExecutionAllowedIfNeeded()) {
-                completeDrainIfRequested()
                 waitForNewOperationAndExecutionInterval()
                 enqueueIntoBucket++
                 continue
@@ -445,6 +449,8 @@ internal class OperationRepo(
             while (!isExecutionAllowed()) {
                 waiter.waitForWake()
             }
+            // Ops enqueued while parked took the current bucket; open a new one so they run now.
+            enqueueIntoBucket++
         }
         return true
     }
@@ -737,21 +743,7 @@ internal class OperationRepo(
         val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
         val now = _time.elapsedRealtimeMillis
         return synchronized(queue) {
-            // An op must not overtake an earlier op on the same record that is waiting to retry.
-            val waitingRecords = mutableSetOf<String>()
-            val startingOp =
-                queue.firstOrNull {
-                    if (it.retryAt > now) {
-                        waitingRecords.add(it.operation.applyToRecordId)
-                        return@firstOrNull false
-                    }
-                    it.operation.applyToRecordId !in waitingRecords &&
-                        it.operation.canStartExecute &&
-                        _newRecordState.canAccess(it.operation.applyToRecordId) &&
-                        it.bucket <= bucketFilter &&
-                        // Outer gate: skip IV JWT check entirely on old code path.
-                        (!newCodePathsRun || hasValidJwtIfRequired(_jwtTokenStore, it.operation, ivBehaviorActive))
-                }
+            val startingOp = findStartingOp(now, bucketFilter, newCodePathsRun, ivBehaviorActive)
 
             if (startingOp != null) {
                 queue.remove(startingOp)
@@ -765,6 +757,32 @@ internal class OperationRepo(
             } else {
                 null
             }
+        }
+    }
+
+    /**
+     * The starting-op rule shared by [getNextOps] and [scheduleBackgroundRunIn]. Pass a null
+     * [bucketFilter] to ignore buckets. THIS SHOULD BE CALLED WHILE THE QUEUE IS SYNCHRONIZED!!
+     */
+    private fun findStartingOp(
+        now: Long,
+        bucketFilter: Int?,
+        newCodePathsRun: Boolean,
+        ivBehaviorActive: Boolean,
+    ): OperationQueueItem? {
+        // An op must not overtake an earlier op on the same record that is waiting to retry.
+        val waitingRecords = mutableSetOf<String>()
+        return queue.firstOrNull {
+            if (it.retryAt > now) {
+                waitingRecords.add(it.operation.applyToRecordId)
+                return@firstOrNull false
+            }
+            it.operation.applyToRecordId !in waitingRecords &&
+                it.operation.canStartExecute &&
+                _newRecordState.canAccess(it.operation.applyToRecordId) &&
+                (bucketFilter == null || it.bucket <= bucketFilter) &&
+                // Outer gate: skip IV JWT check entirely on old code path.
+                (!newCodePathsRun || hasValidJwtIfRequired(_jwtTokenStore, it.operation, ivBehaviorActive))
         }
     }
 

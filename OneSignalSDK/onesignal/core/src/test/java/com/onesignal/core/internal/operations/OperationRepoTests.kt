@@ -1676,6 +1676,50 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.scheduleBackgroundRunIn shouldBe 0L
     }
 
+    test("scheduleBackgroundRunIn is null while identity verification is unresolved") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.UNKNOWN
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+    }
+
+    test("background enqueue with hold on asks BackgroundManager to schedule a SyncJob") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.inForeground.set(false)
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        mocks.operationRepo.bindRequestBackgroundSchedule { requests.incrementAndGet() }
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        requests.get() shouldBe 1
+    }
+
+    test("op enqueued while parked in the background runs after foregrounding without another wake") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.configModelStore.model.opRepoExecutionInterval = 10
+        mocks.inForeground.set(false)
+        val executed = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executed.trySend(Unit)
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        delay(100)
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+
+        mocks.inForeground.set(true)
+        mocks.operationRepo.forceExecuteOperations()
+
+        withTimeoutOrNull(1_000) { repeat(2) { executed.receive() } } shouldBe Unit
+    }
+
     test("foregrounding after a background wait allows execution without backgroundRun") {
         val mocks = Mocks()
         mocks.holdBackgroundHttp.set(true)

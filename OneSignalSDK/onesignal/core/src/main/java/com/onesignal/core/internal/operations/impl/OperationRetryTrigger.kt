@@ -2,6 +2,7 @@ package com.onesignal.core.internal.operations.impl
 
 import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.background.IBackgroundManager
 import com.onesignal.core.internal.device.IConnectivityMonitor
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.startup.IStartableService
@@ -16,6 +17,7 @@ internal class OperationRetryTrigger(
     private val connectivityMonitor: IConnectivityMonitor,
     private val operationRepo: OperationRepo,
     private val featureManager: IFeatureManager,
+    private val backgroundManager: IBackgroundManager,
 ) : IStartableService, IApplicationLifecycleHandler {
     private val monitoring = AtomicBoolean(false)
 
@@ -24,6 +26,7 @@ internal class OperationRetryTrigger(
         operationRepo.bindHoldBackgroundHttp {
             featureManager.isEnabled(FeatureFlag.SDK_OPREPO_BACKGROUND_HOLD)
         }
+        operationRepo.bindRequestBackgroundSchedule { backgroundManager.requestBackgroundSchedule() }
         applicationService.addApplicationLifecycleHandler(this)
     }
 

@@ -82,6 +82,12 @@ internal class BackgroundManager(
         runOnSerialIO { scheduleBackground() }
     }
 
+    override fun requestBackgroundSchedule() {
+        runOnSerialIO {
+            if (!_applicationService.isInForeground) scheduleBackground()
+        }
+    }
+
     private fun scheduleBackground() {
         // Go through the background services to figure out whether, and when, to schedule the background run.
         var minDelay: Long? = null

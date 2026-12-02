@@ -52,7 +52,9 @@ internal class SessionService(
         get() {
             val session = this.session ?: return null
             val config = this.config ?: return null
-            return if (session.isValid) config.sessionFocusTimeout else null
+            if (!session.isValid) return null
+            if (session.unfocusTime <= 0L) return config.sessionFocusTimeout
+            return (config.sessionFocusTimeout - (_time.currentTimeMillis - session.unfocusTime)).coerceAtLeast(0L)
         }
 
     private val sessionLifeCycleNotifier: EventProducer<ISessionLifecycleHandler> = EventProducer()
@@ -77,6 +79,13 @@ internal class SessionService(
      * the SDK.
      */
     override suspend fun backgroundRun() {
+        val session = this.session
+        val config = this.config
+        if (session?.isValid == true && config != null &&
+            session.isFocusTimeoutPending(_time.currentTimeMillis, config.sessionFocusTimeout)
+        ) {
+            return
+        }
         endSession()
     }
 
@@ -130,6 +139,8 @@ internal class SessionService(
             endSession()
         }
 
+        session.unfocusTime = 0L
+
         if (!session.isValid) {
             // As the old session was made inactive, we need to create a new session
             shouldFireOnSubscribe = firedOnSubscribe
@@ -161,6 +172,7 @@ internal class SessionService(
             Logging.warn("SessionService.onUnfocused called before bootstrap; ignoring.")
             return
         }
+        session.unfocusTime = unfocusTimeMs
         // capture the amount of time the app was focused
         val dt = unfocusTimeMs - session.focusTime
         session.activeDuration += dt
