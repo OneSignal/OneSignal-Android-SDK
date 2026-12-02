@@ -10,8 +10,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -43,11 +47,12 @@ import com.onesignal.example.data.model.NotificationExtensionOptions
 import com.onesignal.example.data.model.NotificationType
 import com.onesignal.example.ui.components.LocalSnackbarController
 import com.onesignal.example.ui.components.LogView
-import com.onesignal.example.ui.components.PrimaryButton
+import com.onesignal.example.ui.components.SecondaryButton
 import com.onesignal.example.ui.components.TooltipDialog
 import com.onesignal.example.ui.components.rememberSnackbarController
 import com.onesignal.example.ui.secondary.SecondaryActivity
 import com.onesignal.example.ui.theme.DemoLayout
+import com.onesignal.example.ui.theme.OsInk
 import com.onesignal.example.util.TooltipHelper
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -64,7 +69,6 @@ fun MainScreen(viewModel: MainViewModel) {
     val privacyConsentGiven by viewModel.privacyConsentGiven.observeAsState(false)
     val externalUserId by viewModel.externalUserId.observeAsState()
     val language by viewModel.language.observeAsState("")
-    val useIdentityVerification by viewModel.useIdentityVerification.observeAsState(false)
     val aliases by viewModel.aliases.observeAsState(emptyList())
     val emails by viewModel.emails.observeAsState(emptyList())
     val smsNumbers by viewModel.smsNumbers.observeAsState(emptyList())
@@ -95,10 +99,10 @@ fun MainScreen(viewModel: MainViewModel) {
                             modifier = Modifier.height(DemoLayout.logoHeight),
                             colorFilter = ColorFilter.tint(Color.White),
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             "Android",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = Color.White,
                         )
                     }
@@ -109,6 +113,8 @@ fun MainScreen(viewModel: MainViewModel) {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
                     modifier = Modifier.testTag("snackbar_toast"),
+                    shape = RoundedCornerShape(DemoLayout.buttonRadius),
+                    containerColor = OsInk,
                     contentColor = Color.White,
                 ) {
                     Text(
@@ -123,7 +129,9 @@ fun MainScreen(viewModel: MainViewModel) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(paddingValues)
+                    // The bottom inset goes inside the scroll content so the list draws behind the
+                    // navigation bar and its last item can still scroll clear of it.
+                    .padding(top = paddingValues.calculateTopPadding())
             ) {
                 LogView()
                 Column(
@@ -131,6 +139,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
                         .verticalScroll(rememberScrollState())
+                        .padding(top = DemoLayout.scrollTopPadding)
                         .testTag("main_scroll_view")
                 ) {
                     AppSection(
@@ -147,13 +156,9 @@ fun MainScreen(viewModel: MainViewModel) {
                     UserSection(
                         externalUserId = externalUserId,
                         language = language,
-                        useIdentityVerification = useIdentityVerification,
-                        onUseIdentityVerificationChange = { viewModel.setUseIdentityVerification(it) },
                         onLanguageChange = { viewModel.setLanguage(it) },
                         onLogin = { userId, jwt -> viewModel.loginUser(userId, jwt) },
-                        onLoginWithProfile = { userId, email, sms, jwt, emailEnabled, smsEnabled ->
-                            viewModel.loginUserWithProfile(userId, email, sms, jwt, emailEnabled, smsEnabled)
-                        },
+                        onLoginWithProfile = { viewModel.loginUserWithProfile(it) },
                         onLogout = { viewModel.logoutUser() },
                         onUpdateJwt = { externalId, token -> viewModel.updateUserJwt(externalId, token) },
                         isLoading = isLoading
@@ -263,15 +268,16 @@ fun MainScreen(viewModel: MainViewModel) {
                         onInfoClick = { showTooltipDialog = "location" }
                     )
 
-                    PrimaryButton(
-                        text = "NEXT SCREEN",
+                    SecondaryButton(
+                        text = "Next Screen",
                         onClick = {
                             context.startActivity(Intent(context, SecondaryActivity::class.java))
                         },
                         testTag = "next_screen_button"
                     )
 
-                    Spacer(modifier = Modifier.height(24.dp))
+                    Spacer(modifier = Modifier.height(DemoLayout.sectionGap))
+                    Spacer(modifier = Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
                 }
             }
         }

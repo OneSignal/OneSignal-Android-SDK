@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -31,8 +33,44 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.onesignal.example.ui.theme.DemoLayout
 import com.onesignal.example.ui.theme.OsDivider
+import com.onesignal.example.ui.theme.OsGrey500
 import com.onesignal.example.ui.theme.OsGrey600
 import com.onesignal.example.ui.theme.OsPrimary
+import com.onesignal.example.ui.theme.rowLabel
+
+// Rows carry no vertical padding of their own, so the card's padding alone sets the list's top and bottom edge.
+// The divider sits lower than center: the row above ends in descender space and the row below starts
+// with ascender space, so equal padding reads as closer to the row above.
+private val ItemDividerSpacingAbove = 5.dp
+private val ItemDividerSpacingBelow = 1.dp
+private val StateSlotHeight = 20.dp
+private val RemoveButtonSize = 28.dp
+private val RemoveIconSize = 16.dp
+
+@Composable
+private fun RemoveButton(contentDescription: String, onClick: () -> Unit, testTag: String?) {
+    // Shift by the button's inner padding so the X lines up with the card's content edge.
+    val modifier = Modifier
+        .size(RemoveButtonSize)
+        .offset(x = (RemoveButtonSize - RemoveIconSize) / 2)
+        .let { if (testTag != null) it.testTag(testTag) else it }
+    IconButton(onClick = onClick, modifier = modifier) {
+        Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = contentDescription,
+            tint = OsGrey600,
+            modifier = Modifier.size(RemoveIconSize),
+        )
+    }
+}
+
+@Composable
+private fun ItemDivider() {
+    HorizontalDivider(
+        color = OsDivider,
+        modifier = Modifier.padding(top = ItemDividerSpacingAbove, bottom = ItemDividerSpacingBelow),
+    )
+}
 
 @Composable
 fun PairItem(
@@ -43,9 +81,7 @@ fun PairItem(
     sectionKey: String? = null,
 ) {
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(DemoLayout.gap / 2),
+        modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -56,7 +92,7 @@ fun PairItem(
             }
             Text(
                 text = key,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.rowLabel,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = keyModifier,
@@ -76,19 +112,11 @@ fun PairItem(
             )
         }
         if (onDelete != null) {
-            val removeModifier = if (sectionKey != null) {
-                Modifier.size(28.dp).testTag("${sectionKey}_remove_$key")
-            } else {
-                Modifier.size(28.dp)
-            }
-            IconButton(onClick = onDelete, modifier = removeModifier) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Remove $key",
-                    tint = OsPrimary,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
+            RemoveButton(
+                contentDescription = "Remove $key",
+                onClick = onDelete,
+                testTag = sectionKey?.let { "${it}_remove_$key" },
+            )
         }
     }
 }
@@ -101,9 +129,7 @@ fun SingleItem(
     sectionKey: String? = null,
 ) {
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(DemoLayout.gap / 2),
+        modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val valueModifier = Modifier
@@ -116,19 +142,11 @@ fun SingleItem(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val removeModifier = if (sectionKey != null) {
-            Modifier.size(28.dp).testTag("${sectionKey}_remove_$value")
-        } else {
-            Modifier.size(28.dp)
-        }
-        IconButton(onClick = onDelete, modifier = removeModifier) {
-            Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "Remove $value",
-                tint = OsPrimary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
+        RemoveButton(
+            contentDescription = "Remove $value",
+            onClick = onDelete,
+            testTag = sectionKey?.let { "${it}_remove_$value" },
+        )
     }
 }
 
@@ -140,12 +158,12 @@ fun EmptyState(
 ) {
     val containerModifier = modifier
         .fillMaxWidth()
-        .padding(vertical = DemoLayout.cardPadding)
+        .height(StateSlotHeight)
     Box(modifier = containerModifier, contentAlignment = Alignment.Center) {
         Text(
             text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = OsGrey600,
+            style = MaterialTheme.typography.bodySmall,
+            color = OsGrey500,
             modifier = if (sectionKey != null) Modifier.testTag("${sectionKey}_empty") else Modifier,
         )
     }
@@ -158,13 +176,13 @@ fun LoadingState(
 ) {
     val containerModifier = modifier
         .fillMaxWidth()
-        .padding(vertical = DemoLayout.cardPadding)
+        .height(StateSlotHeight)
         .let { if (sectionKey != null) it.testTag("${sectionKey}_loading") else it }
     Box(modifier = containerModifier, contentAlignment = Alignment.Center) {
         CircularProgressIndicator(
             color = OsPrimary,
             strokeWidth = 2.dp,
-            modifier = Modifier.size(24.dp),
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -198,12 +216,12 @@ fun CollapsibleSingleList(
             displayItems.forEachIndexed { index, item ->
                 SingleItem(value = item, onDelete = { onDelete(item) }, sectionKey = sectionKey)
                 if (index < displayItems.lastIndex) {
-                    HorizontalDivider(color = OsDivider)
+                    ItemDivider()
                 }
             }
 
             if (shouldCollapse) {
-                HorizontalDivider(color = OsDivider)
+                HorizontalDivider(color = OsDivider, modifier = Modifier.padding(top = ItemDividerSpacingAbove))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -254,7 +272,7 @@ fun PairList(
                     sectionKey = sectionKey,
                 )
                 if (index < items.lastIndex) {
-                    HorizontalDivider(color = OsDivider)
+                    ItemDivider()
                 }
             }
         }

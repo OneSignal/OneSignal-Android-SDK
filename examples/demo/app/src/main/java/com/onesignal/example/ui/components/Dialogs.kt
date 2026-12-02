@@ -1,10 +1,17 @@
 package com.onesignal.example.ui.components
 
+import android.view.WindowManager
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -14,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -22,28 +30,109 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import com.onesignal.example.data.model.CompositeLoginRequest
 import com.onesignal.example.ui.theme.DemoLayout
+import com.onesignal.example.ui.theme.OsBackdrop
+import com.onesignal.example.ui.theme.OsCardBackground
+import com.onesignal.example.ui.theme.OsControlBorder
 import com.onesignal.example.ui.theme.OsGrey500
+import com.onesignal.example.ui.theme.OsGrey600
 import com.onesignal.example.ui.theme.OsGrey700
 import com.onesignal.example.ui.theme.OsPrimary
 import org.json.JSONObject
 
 private val TextFieldShape = RoundedCornerShape(DemoLayout.inputRadius)
 private val DialogShape = RoundedCornerShape(DemoLayout.dialogRadius)
+private val DialogVerticalInset = 24.dp
+
+// JWTs run to hundreds of characters; wrapping lets testers see what they pasted.
+private const val JWT_MIN_LINES = 3
+private const val JWT_MAX_LINES = 5
 
 @Composable
 private fun dialogTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    unfocusedBorderColor = OsGrey700,
+    unfocusedBorderColor = OsControlBorder,
     focusedBorderColor = OsPrimary,
     cursorColor = OsPrimary,
     focusedLabelColor = OsPrimary,
+    unfocusedLabelColor = OsGrey600,
+    focusedPlaceholderColor = OsGrey500,
+    unfocusedPlaceholderColor = OsGrey500,
 )
+
+// OutlinedTextField enforces a 56dp minimum height; this keeps its look at a denser size
+// so dialogs need less scrolling in Appium runs.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DemoTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: (@Composable () -> Unit)? = null,
+    placeholder: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    supportingText: (@Composable () -> Unit)? = null,
+    isError: Boolean = false,
+    readOnly: Boolean = false,
+    singleLine: Boolean = false,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    shape: Shape = TextFieldShape,
+    colors: TextFieldColors = dialogTextFieldColors(),
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        readOnly = readOnly,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+        cursorBrush = SolidColor(if (isError) MaterialTheme.colorScheme.error else OsPrimary),
+        keyboardOptions = keyboardOptions,
+        interactionSource = interactionSource,
+        singleLine = singleLine,
+        maxLines = maxLines,
+        minLines = minLines,
+        decorationBox = { innerTextField ->
+            OutlinedTextFieldDefaults.DecorationBox(
+                value = value,
+                innerTextField = innerTextField,
+                enabled = true,
+                singleLine = singleLine,
+                visualTransformation = VisualTransformation.None,
+                interactionSource = interactionSource,
+                isError = isError,
+                label = label,
+                placeholder = placeholder,
+                trailingIcon = trailingIcon,
+                supportingText = supportingText,
+                colors = colors,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                container = {
+                    OutlinedTextFieldDefaults.ContainerBox(
+                        enabled = true,
+                        isError = isError,
+                        interactionSource = interactionSource,
+                        colors = colors,
+                        shape = shape,
+                    )
+                },
+            )
+        },
+    )
+}
 
 @Composable
 private fun dialogTextButtonColors() = ButtonDefaults.textButtonColors(
     contentColor = OsPrimary,
     disabledContentColor = OsGrey500,
 )
+
+// Cancel stays neutral so the red confirm action is the one that stands out.
+@Composable
+private fun dialogDismissButtonColors() = ButtonDefaults.textButtonColors(contentColor = OsGrey700)
 
 @Composable
 private fun DialogTitle(text: String, modifier: Modifier = Modifier) {
@@ -54,7 +143,7 @@ private fun DialogTitle(text: String, modifier: Modifier = Modifier) {
 private fun DialogActionLabel(text: String) {
     Text(
         text = text,
-        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
     )
 }
 
@@ -71,6 +160,83 @@ private fun Modifier.exposeTestTagsAsResourceId(): Modifier =
     this.semantics { testTagsAsResourceId = true }
 
 /**
+ * Full-width dialog anchored below the safe area per styles.md "Dialogs".
+ *
+ * The dialog window fills the space between the system bars so the card's
+ * top edge never moves. When the keyboard opens only the bottom bound shrinks
+ * and the content scrolls, which keeps Appium element frames stable while the
+ * action row stays above the keyboard.
+ */
+@Composable
+private fun DemoDialog(
+    onDismissRequest: () -> Unit,
+    title: @Composable () -> Unit,
+    text: @Composable () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            // The system dim covers the status and navigation bars, which the dialog window
+            // itself doesn't reach, so it serves as the osBackdrop.
+            window?.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window?.setDimAmount(OsBackdrop.alpha)
+            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .exposeTestTagsAsResourceId(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismissRequest,
+                    ),
+            )
+            Surface(
+                modifier = Modifier
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = DemoLayout.pagePadding, vertical = DialogVerticalInset)
+                    .fillMaxWidth()
+                    .wrapContentHeight(Alignment.Top),
+                shape = DialogShape,
+                color = OsCardBackground,
+            ) {
+                Column {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .padding(start = 20.dp, end = 20.dp, top = 20.dp),
+                    ) {
+                        title()
+                        Spacer(modifier = Modifier.height(12.dp))
+                        text()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(DemoLayout.gap, Alignment.End),
+                    ) {
+                        dismissButton?.invoke()
+                        confirmButton()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Dialog for entering a single value.
  */
 @Composable
@@ -85,15 +251,13 @@ fun SingleInputDialog(
 ) {
     var value by remember { mutableStateOf("") }
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle(title)
         },
         text = {
-            OutlinedTextField(
+            DemoTextField(
                 value = value,
                 onValueChange = { value = it },
                 label = { Text(label) },
@@ -115,11 +279,10 @@ fun SingleInputDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
@@ -140,61 +303,50 @@ fun PairInputDialog(
     var key by remember { mutableStateOf("") }
     var value by remember { mutableStateOf("") }
 
-    Dialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-            shape = DialogShape,
-            tonalElevation = 2.dp
-        ) {
-            Column(modifier = Modifier.padding(24.dp)) {
-                DialogTitle(title)
-                Spacer(modifier = Modifier.height(20.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = key,
-                        onValueChange = { key = it },
-                        label = { Text(keyLabel) },
-                        modifier = Modifier.weight(1f).applyTestTag(keyTestTag),
-                        singleLine = true,
-                        shape = TextFieldShape,
-                        colors = dialogTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = value,
-                        onValueChange = { value = it },
-                        label = { Text(valueLabel) },
-                        modifier = Modifier.weight(1f).applyTestTag(valueTestTag),
-                        singleLine = true,
-                        shape = TextFieldShape,
-                        colors = dialogTextFieldColors()
-                    )
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
-                        DialogActionLabel("Cancel")
-                    }
-                    TextButton(
-                        onClick = { onConfirm(key, value) },
-                        enabled = key.isNotBlank() && value.isNotBlank(),
-                        modifier = Modifier.applyTestTag(confirmTestTag),
-                        colors = dialogTextButtonColors(),
-                    ) {
-                        DialogActionLabel("Add")
-                    }
-                }
+        title = { DialogTitle(title) },
+        text = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DemoTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    label = { Text(keyLabel) },
+                    modifier = Modifier.weight(1f).applyTestTag(keyTestTag),
+                    singleLine = true,
+                    shape = TextFieldShape,
+                    colors = dialogTextFieldColors()
+                )
+                DemoTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text(valueLabel) },
+                    modifier = Modifier.weight(1f).applyTestTag(valueTestTag),
+                    singleLine = true,
+                    shape = TextFieldShape,
+                    colors = dialogTextFieldColors()
+                )
             }
-        }
-    }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(key, value) },
+                enabled = key.isNotBlank() && value.isNotBlank(),
+                modifier = Modifier.applyTestTag(confirmTestTag),
+                colors = dialogTextButtonColors(),
+            ) {
+                DialogActionLabel("Add")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
+                DialogActionLabel("Cancel")
+            }
+        },
+    )
 }
 
 /**
@@ -212,112 +364,96 @@ fun MultiPairInputDialog(
 
     val allValid = pairs.all { it.first.isNotBlank() && it.second.isNotBlank() }
 
-    Dialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-            shape = DialogShape,
-            tonalElevation = 2.dp
-        ) {
-            Column(modifier = Modifier.padding(24.dp)) {
-                DialogTitle(title)
-                Spacer(modifier = Modifier.height(20.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 400.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    pairs.forEachIndexed { index, (key, value) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = key,
-                                onValueChange = { newKey ->
-                                    pairs = pairs.toMutableList().apply {
-                                        this[index] = Pair(newKey, this[index].second)
-                                    }
-                                },
-                                label = { Text(keyLabel) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("multipair_key_$index"),
-                                singleLine = true,
-                                shape = TextFieldShape,
-                                colors = dialogTextFieldColors()
-                            )
-                            OutlinedTextField(
-                                value = value,
-                                onValueChange = { newValue ->
-                                    pairs = pairs.toMutableList().apply {
-                                        this[index] = Pair(this[index].first, newValue)
-                                    }
-                                },
-                                label = { Text(valueLabel) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("multipair_value_$index"),
-                                singleLine = true,
-                                shape = TextFieldShape,
-                                colors = dialogTextFieldColors()
-                            )
-                            if (pairs.size > 1) {
-                                IconButton(
-                                    onClick = {
-                                        pairs = pairs.toMutableList().apply { removeAt(index) }
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Remove row",
-                                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
-                                    )
+        title = { DialogTitle(title) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                pairs.forEachIndexed { index, (key, value) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DemoTextField(
+                            value = key,
+                            onValueChange = { newKey ->
+                                pairs = pairs.toMutableList().apply {
+                                    this[index] = Pair(newKey, this[index].second)
                                 }
+                            },
+                            label = { Text(keyLabel) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("multipair_key_$index"),
+                            singleLine = true,
+                            shape = TextFieldShape,
+                            colors = dialogTextFieldColors()
+                        )
+                        DemoTextField(
+                            value = value,
+                            onValueChange = { newValue ->
+                                pairs = pairs.toMutableList().apply {
+                                    this[index] = Pair(this[index].first, newValue)
+                                }
+                            },
+                            label = { Text(valueLabel) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("multipair_value_$index"),
+                            singleLine = true,
+                            shape = TextFieldShape,
+                            colors = dialogTextFieldColors()
+                        )
+                        if (pairs.size > 1) {
+                            IconButton(
+                                onClick = {
+                                    pairs = pairs.toMutableList().apply { removeAt(index) }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove row",
+                                    tint = OsGrey600
+                                )
                             }
                         }
-                        if (index < pairs.lastIndex) {
-                            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-                        }
                     }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    TextButton(
-                        onClick = { pairs = pairs + Pair("", "") },
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .testTag("multipair_add_row_button")
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add Row")
+                    if (index < pairs.lastIndex) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
                     }
                 }
-                Spacer(modifier = Modifier.height(24.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                TextButton(
+                    onClick = { pairs = pairs + Pair("", "") },
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .testTag("multipair_add_row_button")
                 ) {
-                    TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
-                        DialogActionLabel("Cancel")
-                    }
-                    TextButton(
-                        onClick = { onConfirm(pairs) },
-                        enabled = allValid,
-                        modifier = Modifier.testTag("multipair_confirm_button"),
-                        colors = dialogTextButtonColors(),
-                    ) {
-                        DialogActionLabel("Add All")
-                    }
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Add Row")
                 }
             }
-        }
-    }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(pairs) },
+                enabled = allValid,
+                modifier = Modifier.testTag("multipair_confirm_button"),
+                colors = dialogTextButtonColors(),
+            ) {
+                DialogActionLabel("Add All")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
+                DialogActionLabel("Cancel")
+            }
+        },
+    )
 }
 
 /**
@@ -332,50 +468,45 @@ fun MultiSelectRemoveDialog(
 ) {
     var selectedKeys by remember { mutableStateOf(setOf<String>()) }
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle(title)
         },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 400.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
-                items.forEach { (key, _) ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                selectedKeys = if (key in selectedKeys) {
-                                    selectedKeys - key
-                                } else {
-                                    selectedKeys + key
+            Column(modifier = Modifier.fillMaxWidth()) {
+                CompactControls {
+                    items.forEach { (key, _) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedKeys = if (key in selectedKeys) {
+                                        selectedKeys - key
+                                    } else {
+                                        selectedKeys + key
+                                    }
                                 }
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = key in selectedKeys,
-                            onCheckedChange = { checked ->
-                                selectedKeys = if (checked) {
-                                    selectedKeys + key
-                                } else {
-                                    selectedKeys - key
-                                }
-                            },
-                            modifier = Modifier.testTag("remove_checkbox_$key"),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = key,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = key in selectedKeys,
+                                onCheckedChange = { checked ->
+                                    selectedKeys = if (checked) {
+                                        selectedKeys + key
+                                    } else {
+                                        selectedKeys - key
+                                    }
+                                },
+                                modifier = Modifier.testTag("remove_checkbox_$key"),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = key,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
                     }
                 }
             }
@@ -391,11 +522,10 @@ fun MultiSelectRemoveDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
@@ -412,16 +542,14 @@ fun LoginDialog(
     var externalId by remember { mutableStateOf("") }
     var jwtToken by remember { mutableStateOf("") }
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle("Login User")
         },
         text = {
             Column {
-                OutlinedTextField(
+                DemoTextField(
                     value = externalId,
                     onValueChange = { externalId = it },
                     label = { Text("External User Id") },
@@ -433,14 +561,15 @@ fun LoginDialog(
                     colors = dialogTextFieldColors()
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
+                DemoTextField(
                     value = jwtToken,
                     onValueChange = { jwtToken = it },
                     label = { Text("JWT Token (optional)") },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("login_user_jwt_input"),
-                    singleLine = true,
+                    minLines = JWT_MIN_LINES,
+                    maxLines = JWT_MAX_LINES,
                     shape = TextFieldShape,
                     colors = dialogTextFieldColors()
                 )
@@ -457,43 +586,97 @@ fun LoginDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
+    )
+}
+
+@Composable
+fun UpdateUserJwtDialog(
+    initialExternalId: String,
+    onDismiss: () -> Unit,
+    onConfirm: (externalId: String, token: String) -> Unit,
+) {
+    var externalId by remember { mutableStateOf(initialExternalId) }
+    var token by remember { mutableStateOf("") }
+
+    DemoDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            DialogTitle("Update User JWT")
+        },
+        text = {
+            Column {
+                DemoTextField(
+                    value = externalId,
+                    onValueChange = { externalId = it },
+                    label = { Text("External User Id") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_jwt_external_id_input"),
+                    singleLine = true,
+                    shape = TextFieldShape,
+                    colors = dialogTextFieldColors()
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                DemoTextField(
+                    value = token,
+                    onValueChange = { token = it },
+                    label = { Text("JWT Token") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_jwt_token_input"),
+                    minLines = JWT_MIN_LINES,
+                    maxLines = JWT_MAX_LINES,
+                    shape = TextFieldShape,
+                    colors = dialogTextFieldColors()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(externalId, token) },
+                enabled = externalId.isNotBlank() && token.isNotBlank(),
+                modifier = Modifier.testTag("update_jwt_confirm_button"),
+                colors = dialogTextButtonColors(),
+            ) {
+                DialogActionLabel("Update")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
+                DialogActionLabel("Cancel")
+            }
+        },
     )
 }
 
 @Composable
 fun CompositeLoginDialog(
     onDismiss: () -> Unit,
-    onConfirm: (
-        externalId: String,
-        email: String?,
-        sms: String?,
-        jwt: String?,
-        emailEnabled: Boolean?,
-        smsEnabled: Boolean?,
-    ) -> Unit,
+    onConfirm: (CompositeLoginRequest) -> Unit,
 ) {
     var externalId by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var sms by remember { mutableStateOf("") }
     var jwtToken by remember { mutableStateOf("") }
-    var emailEnabled by remember { mutableStateOf("") }
-    var smsEnabled by remember { mutableStateOf("") }
+    var emailEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var smsEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var tagKey by remember { mutableStateOf("") }
+    var tagValue by remember { mutableStateOf("") }
+    var aliasLabel by remember { mutableStateOf("") }
+    var aliasId by remember { mutableStateOf("") }
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle("Login With Profile")
         },
         text = {
             Column {
-                OutlinedTextField(
+                DemoTextField(
                     value = externalId,
                     onValueChange = { externalId = it },
                     label = { Text("External User Id") },
@@ -505,7 +688,20 @@ fun CompositeLoginDialog(
                     colors = dialogTextFieldColors()
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
+                DemoTextField(
+                    value = jwtToken,
+                    onValueChange = { jwtToken = it },
+                    label = { Text("JWT Token (optional)") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("composite_login_jwt_input"),
+                    minLines = JWT_MIN_LINES,
+                    maxLines = JWT_MAX_LINES,
+                    shape = TextFieldShape,
+                    colors = dialogTextFieldColors()
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                DemoTextField(
                     value = email,
                     onValueChange = { email = it },
                     label = { Text("Email (optional)") },
@@ -518,10 +714,19 @@ fun CompositeLoginDialog(
                     colors = dialogTextFieldColors()
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
+                SubscriptionStatusField(
+                    label = "Email status",
+                    value = emailEnabled,
+                    onValueChange = { emailEnabled = it },
+                    testTag = "composite_login_email_enabled_input",
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                DemoTextField(
                     value = sms,
                     onValueChange = { sms = it },
                     label = { Text("SMS (optional)") },
+                    // The SDK rejects numbers that aren't E.164.
+                    placeholder = { Text("+14155552671") },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("composite_login_sms_input"),
@@ -531,44 +736,35 @@ fun CompositeLoginDialog(
                     colors = dialogTextFieldColors()
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = emailEnabled,
-                    onValueChange = { emailEnabled = it },
-                    label = { Text("Email status: true / false / blank") },
-                    isError = emailEnabled.isStatusTypo(),
-                    supportingText = { if (emailEnabled.isStatusTypo()) Text("Type true, false, or leave blank") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("composite_login_email_enabled_input"),
-                    singleLine = true,
-                    shape = TextFieldShape,
-                    colors = dialogTextFieldColors()
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
+                SubscriptionStatusField(
+                    label = "SMS status",
                     value = smsEnabled,
                     onValueChange = { smsEnabled = it },
-                    label = { Text("SMS status: true / false / blank") },
-                    isError = smsEnabled.isStatusTypo(),
-                    supportingText = { if (smsEnabled.isStatusTypo()) Text("Type true, false, or leave blank") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("composite_login_sms_enabled_input"),
-                    singleLine = true,
-                    shape = TextFieldShape,
-                    colors = dialogTextFieldColors()
+                    testTag = "composite_login_sms_enabled_input",
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = jwtToken,
-                    onValueChange = { jwtToken = it },
-                    label = { Text("JWT Token (optional)") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("composite_login_jwt_input"),
-                    singleLine = true,
-                    shape = TextFieldShape,
-                    colors = dialogTextFieldColors()
+                ProfilePairRow(
+                    caption = "Tag (optional)",
+                    keyLabel = "Key",
+                    key = tagKey,
+                    onKeyChange = { tagKey = it },
+                    keyTestTag = "composite_login_tag_key_input",
+                    valueLabel = "Value",
+                    value = tagValue,
+                    onValueChange = { tagValue = it },
+                    valueTestTag = "composite_login_tag_value_input",
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                ProfilePairRow(
+                    caption = "Alias (optional)",
+                    keyLabel = "Label",
+                    key = aliasLabel,
+                    onKeyChange = { aliasLabel = it },
+                    keyTestTag = "composite_login_alias_label_input",
+                    valueLabel = "ID",
+                    value = aliasId,
+                    onValueChange = { aliasId = it },
+                    valueTestTag = "composite_login_alias_id_input",
                 )
             }
         },
@@ -576,15 +772,21 @@ fun CompositeLoginDialog(
             TextButton(
                 onClick = {
                     onConfirm(
-                        externalId,
-                        email.ifBlank { null },
-                        sms.ifBlank { null },
-                        jwtToken.ifBlank { null },
-                        emailEnabled.toOptionalBoolean(),
-                        smsEnabled.toOptionalBoolean(),
+                        CompositeLoginRequest(
+                            externalId = externalId,
+                            jwt = jwtToken.ifBlank { null },
+                            email = email.ifBlank { null },
+                            emailEnabled = emailEnabled.takeIf { email.isNotBlank() },
+                            sms = sms.ifBlank { null },
+                            smsEnabled = smsEnabled.takeIf { sms.isNotBlank() },
+                            tags = completePair(tagKey, tagValue),
+                            aliases = completePair(aliasLabel, aliasId),
+                        ),
                     )
                 },
-                enabled = externalId.isNotBlank() && !emailEnabled.isStatusTypo() && !smsEnabled.isStatusTypo(),
+                enabled = externalId.isNotBlank() &&
+                    !isHalfFilled(tagKey, tagValue) &&
+                    !isHalfFilled(aliasLabel, aliasId),
                 modifier = Modifier.testTag("composite_login_confirm_button"),
                 colors = dialogTextButtonColors(),
             ) {
@@ -592,19 +794,119 @@ fun CompositeLoginDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
-/** Blank means the caller is not stating a status, which the SDK sends as omitted. */
-private fun String.toOptionalBoolean(): Boolean? = trim().lowercase().toBooleanStrictOrNull()
+private fun completePair(key: String, value: String): Map<String, String> =
+    if (key.isNotBlank() && value.isNotBlank()) mapOf(key to value) else emptyMap()
 
-/** Text that is neither blank nor a boolean, so it would silently read as "no status". */
-private fun String.isStatusTypo(): Boolean = isNotBlank() && toOptionalBoolean() == null
+// The SDK rejects empty keys and values, so a row must be fully filled or left empty.
+private fun isHalfFilled(key: String, value: String): Boolean = key.isNotBlank() != value.isNotBlank()
+
+private const val HALF_FILLED_HINT = "Fill both or leave both empty"
+
+@Composable
+private fun ProfilePairRow(
+    caption: String,
+    keyLabel: String,
+    key: String,
+    onKeyChange: (String) -> Unit,
+    keyTestTag: String,
+    valueLabel: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    valueTestTag: String,
+) {
+    val keyMissing = key.isBlank() && value.isNotBlank()
+    val valueMissing = value.isBlank() && key.isNotBlank()
+    Text(
+        text = caption,
+        style = MaterialTheme.typography.bodySmall,
+        color = OsGrey700,
+        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        DemoTextField(
+            value = key,
+            onValueChange = onKeyChange,
+            label = { Text(keyLabel) },
+            isError = keyMissing,
+            supportingText = if (keyMissing) { { Text(HALF_FILLED_HINT) } } else null,
+            modifier = Modifier.weight(1f).testTag(keyTestTag),
+            singleLine = true,
+            shape = TextFieldShape,
+            colors = dialogTextFieldColors(),
+        )
+        DemoTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(valueLabel) },
+            isError = valueMissing,
+            supportingText = if (valueMissing) { { Text(HALF_FILLED_HINT) } } else null,
+            modifier = Modifier.weight(1f).testTag(valueTestTag),
+            singleLine = true,
+            shape = TextFieldShape,
+            colors = dialogTextFieldColors(),
+        )
+    }
+}
+
+// Drops Material's 48dp touch target around radios and checkboxes; their rows are tappable instead.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CompactControls(content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalMinimumInteractiveComponentEnforcement provides false, content = content)
+}
+
+// "Default" sends no status: an existing address keeps its own, a new one gets the backend default.
+private val subscriptionStatusOptions = listOf(
+    "Default" to null,
+    "Subscribed" to true,
+    "Unsubscribed" to false,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SubscriptionStatusField(
+    label: String,
+    value: Boolean?,
+    onValueChange: (Boolean?) -> Unit,
+    testTag: String,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+        DemoTextField(
+            value = subscriptionStatusOptions.first { it.second == value }.first,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(label) },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .menuAnchor()
+                .testTag(testTag),
+            singleLine = true,
+            shape = TextFieldShape,
+            colors = dialogTextFieldColors(),
+        )
+        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            subscriptionStatusOptions.forEach { (optionLabel, optionValue) ->
+                DropdownMenuItem(
+                    text = { Text(optionLabel) },
+                    onClick = {
+                        onValueChange(optionValue)
+                        expanded = false
+                    },
+                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                )
+            }
+        }
+    }
+}
 
 /**
  * Dialog for outcome selection and input.
@@ -626,36 +928,39 @@ fun OutcomeDialog(
         Triple(2, "Outcome with Value", "outcome_type_value_radio")
     )
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle("Send Outcome")
         },
         text = {
             Column {
-                outcomeTypes.forEach { (index, label, tag) ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = selectedType == index,
-                            onClick = { selectedType = index },
-                            modifier = Modifier.testTag(tag),
-                        )
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
+                CompactControls {
+                    outcomeTypes.forEach { (index, label, tag) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectable(selected = selectedType == index, onClick = { selectedType = index })
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selectedType == index,
+                                onClick = { selectedType = index },
+                                modifier = Modifier.testTag(tag),
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                modifier = Modifier.padding(start = 12.dp),
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                OutlinedTextField(
+                DemoTextField(
                     value = outcomeName,
                     onValueChange = { outcomeName = it },
                     label = { Text("Outcome Name") },
@@ -668,8 +973,8 @@ fun OutcomeDialog(
                 )
 
                 if (selectedType == 2) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DemoTextField(
                         value = outcomeValue,
                         onValueChange = { outcomeValue = it },
                         label = { Text("Value") },
@@ -701,11 +1006,10 @@ fun OutcomeDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
@@ -747,16 +1051,14 @@ fun TrackEventDialog(
 
     val isValueValid = isValidJsonObject(eventValue)
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle("Track Event")
         },
         text = {
             Column {
-                OutlinedTextField(
+                DemoTextField(
                     value = eventName,
                     onValueChange = { eventName = it },
                     label = { Text("Event Name") },
@@ -769,9 +1071,9 @@ fun TrackEventDialog(
                     colors = dialogTextFieldColors()
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedTextField(
+                DemoTextField(
                     value = eventValue,
                     onValueChange = {
                         eventValue = it
@@ -816,11 +1118,10 @@ fun TrackEventDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
@@ -835,16 +1136,14 @@ fun CustomNotificationDialog(
     var title by remember { mutableStateOf("") }
     var body by remember { mutableStateOf("") }
 
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             DialogTitle("Custom Notification")
         },
         text = {
             Column {
-                OutlinedTextField(
+                DemoTextField(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("Title") },
@@ -855,8 +1154,8 @@ fun CustomNotificationDialog(
                     shape = TextFieldShape,
                     colors = dialogTextFieldColors()
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
+                Spacer(modifier = Modifier.height(12.dp))
+                DemoTextField(
                     value = body,
                     onValueChange = { body = it },
                     label = { Text("Body") },
@@ -880,11 +1179,10 @@ fun CustomNotificationDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, colors = dialogTextButtonColors()) {
+            TextButton(onClick = onDismiss, colors = dialogDismissButtonColors()) {
                 DialogActionLabel("Cancel")
             }
         },
-        shape = DialogShape
     )
 }
 
@@ -898,10 +1196,8 @@ fun TooltipDialog(
     options: List<Pair<String, String>>? = null,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
+    DemoDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = DemoLayout.pagePadding).exposeTestTagsAsResourceId(),
-        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             Text(
                 title,
@@ -922,6 +1218,7 @@ fun TooltipDialog(
                         Text(
                             text = "• $name: $desc",
                             style = MaterialTheme.typography.bodySmall,
+                            color = OsGrey700,
                             modifier = Modifier.padding(vertical = 3.dp)
                         )
                     }
@@ -937,6 +1234,5 @@ fun TooltipDialog(
                 DialogActionLabel("OK")
             }
         },
-        shape = DialogShape
     )
 }
