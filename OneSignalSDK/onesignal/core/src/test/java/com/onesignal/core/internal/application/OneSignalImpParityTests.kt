@@ -10,8 +10,13 @@ import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_ATTEMPTED
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_BLOCKED_BY_CONSENT
+import com.onesignal.debug.internal.logging.logger.android.unreachableLogRequest
+import com.onesignal.internal.LoggerLifecycleManager
 import com.onesignal.internal.OneSignalImp
 import com.onesignal.internal.OneSignalImpV2
+import com.onesignal.logger.ILogHttpSender
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -216,6 +221,54 @@ class OneSignalImpParityTests : FunSpec({
             val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
             listOf(os.consentGiven, model.consentGiven, os.queueWasForced()) shouldBe listOf(true, true, false)
             listOf(os.consentGiven, model.consentGiven, os.queueWasForced())
+        }
+    }
+
+    // The log sender opens its own connection, so HttpClient's consent check never sees it and
+    // each implementation has to hand it the consent the app set. That consent lives in the
+    // pre-init fields until init copies them into the config model, and in the model from then
+    // on. Both have to reach the sender, on both implementations.
+
+    /** Sends through the implementation's own log sender, which exists once init has built the logger. */
+    fun IOneSignal.logSendStatus(): Int {
+        val manager = javaClass.getDeclaredField("observabilityManager").apply { isAccessible = true }.get(this)
+        val sender =
+            LoggerLifecycleManager::class.java.getDeclaredField("httpSender").apply { isAccessible = true }.get(manager)
+        return runBlocking { (sender as ILogHttpSender).send(unreachableLogRequest()).statusCode }
+    }
+
+    test("the log sender follows the privacy consent held in the config model after init") {
+        parity { os, context ->
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+
+            val beforeConsent = os.logSendStatus()
+            os.consentGiven = true
+            val afterConsent = os.logSendStatus()
+            os.consentGiven = false
+            val afterWithdrawal = os.logSendStatus()
+
+            listOf(beforeConsent, afterConsent, afterWithdrawal) shouldBe
+                listOf(LOG_SEND_BLOCKED_BY_CONSENT, LOG_SEND_ATTEMPTED, LOG_SEND_BLOCKED_BY_CONSENT)
+            listOf(beforeConsent, afterConsent, afterWithdrawal)
+        }
+    }
+
+    // An init with no app ID stops after the logger is up and before settings are copied into the
+    // model, and it stays there. That makes it the deterministic way to hold the SDK in a state
+    // every launch passes through briefly, where the pre-init fields are the only record.
+    test("the log sender follows privacy consent set before init has copied it into the model") {
+        parity { os, context ->
+            os.consentRequired = true
+            runBlocking { os.initWithContextSuspend(IsolatedPrefsContext(context), null) } shouldBe false
+
+            val beforeConsent = os.logSendStatus()
+            os.consentGiven = true
+            val afterConsent = os.logSendStatus()
+
+            listOf(beforeConsent, afterConsent) shouldBe listOf(LOG_SEND_BLOCKED_BY_CONSENT, LOG_SEND_ATTEMPTED)
+            listOf(beforeConsent, afterConsent)
         }
     }
 })

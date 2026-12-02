@@ -213,12 +213,19 @@ internal class OneSignalImpV2 : IOneSignal,
 
     // get the current config model, if there is one
     private val configModel: ConfigModel by lazy { services.getService<ConfigModelStore>().model }
+
+    // Volatile because the logger's consent check reads these two, and [configApplied], without configLock.
+    @Volatile
     private var _consentRequired: Boolean? = null
+
+    @Volatile
     private var _consentGiven: Boolean? = null
     private var _disableGMSMissingPrompt: Boolean? = null
 
     // Guards the pre-init fields above and [configApplied], so a setter racing updateConfig is never lost.
     private val configLock: Any = Any()
+
+    @Volatile
     private var configApplied = false
 
     // Set once services are bootstrapped; a retry after FAILED must not subscribe listeners twice.
@@ -277,8 +284,15 @@ internal class OneSignalImpV2 : IOneSignal,
         val featureManagerProvider = { services.getService<IFeatureManager>() }
         if (observabilityManager == null) {
             observabilityManager =
-                LoggerLifecycleManager(context = context, featureManagerProvider = featureManagerProvider)
-                    .also { it.initializeFromCachedConfig() }
+                LoggerLifecycleManager(
+                    context = context,
+                    featureManagerProvider = featureManagerProvider,
+                    // The logger starts before updateConfig, so until then this launch's consent is
+                    // still in the fields. They are read without configLock, since the logger calls
+                    // these under its own lock and the setters notify the logger under configLock.
+                    consentRequired = { if (configApplied) configModel.consentRequired else _consentRequired },
+                    consentGiven = { if (configApplied) configModel.consentGiven else _consentGiven },
+                ).also { it.initializeFromCachedConfig() }
         }
         logStartupDiagnostics(context)
 
