@@ -440,10 +440,11 @@ internal class OperationRepo(
      * @return false when backgrounded with nothing to run, so the caller should wait for work.
      */
     private suspend fun awaitExecutionAllowedIfNeeded(): Boolean {
-        if (isExecutionAllowed()) return true
-        if (!hasQueuedOperations() && !isDrainRequested()) return false
-        while (!isExecutionAllowed()) {
-            waiter.waitForWake()
+        if (!isExecutionAllowed()) {
+            if (!hasQueuedOperations() && !isDrainRequested()) return false
+            while (!isExecutionAllowed()) {
+                waiter.waitForWake()
+            }
         }
         return true
     }
