@@ -1722,9 +1722,11 @@ class OperationRepoTests : FunSpec({
     test("hold flag on: property op does not HTTP after backgrounding until SyncJob holds") {
         val mocks = Mocks()
         mocks.holdBackgroundHttp.set(true)
-        val batchMs = 50L
+        val batchMs = 500L
         mocks.configModelStore.model.opRepoExecutionInterval = batchMs
         mocks.inForeground.set(true)
+        // Flip to background as the enqueue lands, before the batching timer starts.
+        every { mocks.operationModelStore.add(any()) } answers { mocks.inForeground.set(false) }
         val executed = CompletableDeferred<Unit>()
         coEvery { mocks.executor.execute(any()) } coAnswers {
             executed.complete(Unit)
