@@ -9,42 +9,42 @@ enum class InAppMessageType(
     val triggerValue: String,
 ) {
     TOP_BANNER(
-        title = "TOP",
+        title = "Top",
         triggerKey = "iam_type",
         triggerValue = "top_banner",
     ),
+    CENTER_MODAL(
+        title = "Center",
+        triggerKey = "iam_type",
+        triggerValue = "center_modal",
+    ),
     BOTTOM_BANNER(
-        title = "BOTTOM",
+        title = "Bottom",
         triggerKey = "iam_type",
         triggerValue = "bottom_banner",
     ),
-    CENTER_MODAL(
-        title = "CENTER",
+    FULL_SCREEN(
+        title = "Full",
         triggerKey = "iam_type",
-        triggerValue = "center_modal",
+        triggerValue = "full_screen",
+    ),
+    CAROUSEL(
+        title = "Carousel",
+        triggerKey = "iam_type",
+        triggerValue = "carousel",
     ),
     HTML(
         title = "HTML",
         triggerKey = "iam_type",
         triggerValue = "html",
     ),
-    FULL_SCREEN(
-        title = "FULL",
-        triggerKey = "iam_type",
-        triggerValue = "full_screen",
-    ),
     FULL_BLEED(
-        title = "FULL BLEED",
+        title = "Full Bleed",
         triggerKey = "iam_type",
         triggerValue = "full_bleed",
     ),
-    CAROUSEL(
-        title = "CAROUSEL",
-        triggerKey = "iam_type",
-        triggerValue = "carousel",
-    ),
     CAROUSEL_BLEED(
-        title = "CAROUSEL BLEED",
+        title = "Carousel Bleed",
         triggerKey = "iam_type",
         triggerValue = "carousel_bleed",
     )

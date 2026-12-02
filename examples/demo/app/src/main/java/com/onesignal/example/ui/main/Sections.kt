@@ -1,18 +1,19 @@
 package com.onesignal.example.ui.main
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,25 +22,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.onesignal.example.BuildConfig
+import com.onesignal.example.data.model.CompositeLoginRequest
 import com.onesignal.example.data.model.InAppMessageType
 import com.onesignal.example.data.model.NotificationExtensionOptions
+import com.onesignal.example.ui.components.ButtonGrid
+import com.onesignal.example.ui.components.ButtonStyle
 import com.onesignal.example.ui.components.CardKvRow
 import com.onesignal.example.ui.components.CollapsibleSingleList
+import com.onesignal.example.ui.components.CompositeLoginDialog
 import com.onesignal.example.ui.components.CustomNotificationDialog
 import com.onesignal.example.ui.components.DemoSection
-import com.onesignal.example.ui.components.DestructiveButton
 import com.onesignal.example.ui.components.DropdownRow
-import com.onesignal.example.ui.components.GridPrimaryButton
+import com.onesignal.example.ui.components.GridAction
 import com.onesignal.example.ui.components.LocalSnackbarController
-import com.onesignal.example.ui.components.CompositeLoginDialog
 import com.onesignal.example.ui.components.LoginDialog
 import com.onesignal.example.ui.components.MultiPairInputDialog
 import com.onesignal.example.ui.components.MultiSelectRemoveDialog
 import com.onesignal.example.ui.components.OutcomeDialog
-import com.onesignal.example.ui.components.OutlineButton
 import com.onesignal.example.ui.components.PairInputDialog
 import com.onesignal.example.ui.components.PairList
 import com.onesignal.example.ui.components.PrimaryButton
@@ -47,14 +50,14 @@ import com.onesignal.example.ui.components.SectionCard
 import com.onesignal.example.ui.components.SingleInputDialog
 import com.onesignal.example.ui.components.ToggleRow
 import com.onesignal.example.ui.components.TrackEventDialog
+import com.onesignal.example.ui.components.UpdateUserJwtDialog
 import com.onesignal.example.ui.theme.DemoLayout
-import com.onesignal.example.ui.theme.OsCardBorder
 import com.onesignal.example.ui.theme.OsDivider
-import com.onesignal.example.ui.theme.OsGrey600
-import com.onesignal.example.ui.theme.OsGrey700
 import com.onesignal.example.ui.theme.OsPrimary
-import com.onesignal.example.ui.theme.OsSuccess
 import com.onesignal.example.ui.theme.OsWarningBackground
+import com.onesignal.example.ui.theme.OsWarningBorder
+import com.onesignal.example.ui.theme.OsWarningIcon
+import com.onesignal.example.ui.theme.OsWarningText
 
 private val languageOptions = listOf(
     "Device Default" to "",
@@ -104,25 +107,6 @@ private val languageOptions = listOf(
 )
 
 @Composable
-private fun DemoCard(
-    modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surface,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = DemoLayout.pagePadding),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(DemoLayout.cardBorderWidth, OsCardBorder),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-    ) {
-        Column(modifier = Modifier.padding(DemoLayout.cardPadding), content = content)
-    }
-}
-
-@Composable
 fun AppSection(
     appId: String,
     consentRequired: Boolean,
@@ -132,31 +116,23 @@ fun AppSection(
     onGetKeysClick: () -> Unit,
 ) {
     DemoSection {
-        SectionCard(title = "App", sectionKey = "app") {
-            CardKvRow(label = "App ID", value = appId, valueTestTag = "app_id_value")
-        }
-
-        Spacer(modifier = Modifier.height(DemoLayout.gap))
-
-        DemoCard(containerColor = OsWarningBackground) {
-            Text(
-                "Add your own App ID, then rebuild to fully test all functionality.",
-                style = MaterialTheme.typography.bodySmall,
-                color = OsGrey700,
+        SectionCard(
+            title = "App",
+            sectionKey = "app",
+            // Only the shared example app needs the nudge; a configured App ID is already "your own".
+            aboveCard = if (BuildConfig.USES_DEFAULT_APP_ID) {
+                { GuidanceBanner(onGetKeysClick = onGetKeysClick) }
+            } else {
+                null
+            },
+        ) {
+            CardKvRow(
+                label = "App ID",
+                value = appId,
+                valueTestTag = "app_id_value",
+                copyable = true,
             )
-            Text(
-                "Get your keys at onesignal.com",
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                color = OsPrimary,
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .clickable { onGetKeysClick() },
-            )
-        }
-
-        Spacer(modifier = Modifier.height(DemoLayout.gap))
-
-        DemoCard {
+            CardDivider()
             ToggleRow(
                 label = "Consent Required",
                 description = "Require consent before SDK processes data",
@@ -166,7 +142,7 @@ fun AppSection(
                 contentDescription = "Consent required",
             )
             if (consentRequired) {
-                HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+                CardDivider()
                 ToggleRow(
                     label = "Privacy Consent",
                     description = "Consent given for data collection",
@@ -180,15 +156,56 @@ fun AppSection(
     }
 }
 
+/** styles.md "Guidance Banner": an amber callout above the App card, not a card of its own. */
+@Composable
+private fun GuidanceBanner(onGetKeysClick: () -> Unit) {
+    val shape = MaterialTheme.shapes.medium
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = DemoLayout.pagePadding)
+            .background(OsWarningBackground, shape)
+            .border(DemoLayout.cardBorderWidth, OsWarningBorder, shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Info,
+            contentDescription = null,
+            tint = OsWarningIcon,
+            modifier = Modifier
+                .padding(top = 1.dp, end = 10.dp)
+                .size(16.dp),
+        )
+        Column {
+            Text(
+                "Set your App ID and rebuild to test all features",
+                style = MaterialTheme.typography.bodySmall,
+                color = OsWarningText,
+            )
+            Text(
+                "Create an app at onesignal.com",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                color = OsPrimary,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .clickable { onGetKeysClick() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CardDivider() {
+    HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+}
+
 @Composable
 fun UserSection(
     externalUserId: String?,
     language: String,
-    useIdentityVerification: Boolean,
-    onUseIdentityVerificationChange: (Boolean) -> Unit,
     onLanguageChange: (String) -> Unit,
     onLogin: (String, String?) -> Unit,
-    onLoginWithProfile: (String, String?, String?, String?, Boolean?, Boolean?) -> Unit,
+    onLoginWithProfile: (CompositeLoginRequest) -> Unit,
     onLogout: () -> Unit,
     onUpdateJwt: (String, String) -> Unit,
     isLoading: Boolean = false,
@@ -200,29 +217,13 @@ fun UserSection(
 
     DemoSection {
         SectionCard(title = "User", sectionKey = "user") {
-            ToggleRow(
-                label = "Identity Verification",
-                description = "Use external_id for API calls",
-                checked = useIdentityVerification,
-                onCheckedChange = onUseIdentityVerificationChange,
-                testTag = "identity_verification_toggle",
-                contentDescription = "Identity verification",
-            )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
-            CardKvRow(
-                label = "Status",
-                value = if (isLoggedIn) "Logged In" else "Anonymous",
-                valueTestTag = "user_status_value",
-                valueColor = if (isLoggedIn) OsSuccess else OsGrey600,
-                monospaceValue = true,
-            )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
             CardKvRow(
                 label = "External ID",
-                value = externalUserId ?: "—",
+                value = externalUserId,
                 valueTestTag = "user_external_id_value",
+                copyable = true,
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             DropdownRow(
                 label = "Language",
                 selectedValue = language,
@@ -234,33 +235,35 @@ fun UserSection(
 
         Spacer(modifier = Modifier.height(DemoLayout.gap))
 
-        PrimaryButton(
-            text = if (isLoggedIn) "SWITCH USER" else "LOGIN USER",
-            onClick = { loginOpen = true },
-            enabled = !isLoading,
-            testTag = "login_user_button",
-        )
-
-        OutlineButton(
-            text = "LOGIN WITH PROFILE",
-            onClick = { compositeLoginOpen = true },
-            enabled = !isLoading,
-            testTag = "composite_login_button",
-        )
-
-        if (isLoggedIn) {
-            OutlineButton(
-                text = "LOGOUT USER",
-                onClick = onLogout,
-                enabled = !isLoading,
-                testTag = "logout_user_button",
-            )
-        }
-
-        OutlineButton(
-            text = "UPDATE USER JWT",
-            onClick = { updateJwtOpen = true },
-            testTag = "update_user_jwt_button",
+        ButtonGrid(
+            listOfNotNull(
+                GridAction(
+                    text = if (isLoggedIn) "Switch User" else "Login User",
+                    onClick = { loginOpen = true },
+                    testTag = "login_user_button",
+                    enabled = !isLoading,
+                ),
+                GridAction(
+                    text = "Logout User",
+                    onClick = onLogout,
+                    testTag = "logout_user_button",
+                    style = ButtonStyle.Secondary,
+                    enabled = !isLoading,
+                ).takeIf { isLoggedIn },
+                GridAction(
+                    text = "Login with Profile",
+                    onClick = { compositeLoginOpen = true },
+                    testTag = "composite_login_button",
+                    style = ButtonStyle.Secondary,
+                    enabled = !isLoading,
+                ),
+                GridAction(
+                    text = "Update User JWT",
+                    onClick = { updateJwtOpen = true },
+                    testTag = "update_user_jwt_button",
+                    style = ButtonStyle.Secondary,
+                ).takeIf { isLoggedIn },
+            ),
         )
     }
 
@@ -277,25 +280,21 @@ fun UserSection(
     if (compositeLoginOpen) {
         CompositeLoginDialog(
             onDismiss = { compositeLoginOpen = false },
-            onConfirm = { userId, email, sms, jwt, emailEnabled, smsEnabled ->
-                onLoginWithProfile(userId, email, sms, jwt, emailEnabled, smsEnabled)
+            onConfirm = { request ->
+                onLoginWithProfile(request)
                 compositeLoginOpen = false
             },
         )
     }
 
-    if (updateJwtOpen) {
-        PairInputDialog(
-            title = "Update User JWT",
-            keyLabel = "External User Id",
-            valueLabel = "JWT Token",
+    if (updateJwtOpen && isLoggedIn) {
+        UpdateUserJwtDialog(
+            initialExternalId = externalUserId.orEmpty(),
             onDismiss = { updateJwtOpen = false },
             onConfirm = { externalId, token ->
                 onUpdateJwt(externalId, token)
                 updateJwtOpen = false
             },
-            keyTestTag = "update_jwt_external_id_input",
-            valueTestTag = "update_jwt_token_input",
         )
     }
 }
@@ -310,28 +309,25 @@ fun PushSection(
     onPromptPush: () -> Unit,
     onInfoClick: () -> Unit,
 ) {
+    val isSubscribed = pushEnabled && hasPermission && pushSubscriptionToken.isNotEmpty()
     DemoSection {
         SectionCard(title = "Push", sectionKey = "push", onInfoClick = onInfoClick) {
             CardKvRow(
                 label = "Push ID",
-                value = pushSubscriptionId.takeUnless { it.isNullOrEmpty() } ?: "—",
+                value = pushSubscriptionId,
                 valueTestTag = "push_id_value",
-                valueColor = if (!pushSubscriptionId.isNullOrEmpty()) OsGrey600 else OsGrey600.copy(alpha = 0.5f),
+                copyable = true,
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             CardKvRow(
                 label = "Status",
-                value = if (pushEnabled && hasPermission && pushSubscriptionToken.isNotEmpty()) {
-                    "Subscribed"
-                } else {
-                    "Unsubscribed"
-                },
+                value = if (isSubscribed) "Subscribed" else "Unsubscribed",
                 valueTestTag = "push_subscription_status",
-                monospaceValue = false,
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             ToggleRow(
                 label = "Opted In",
+                description = if (!hasPermission) "Grant push permission to enable" else null,
                 checked = pushEnabled,
                 onCheckedChange = onEnabledChange,
                 enabled = hasPermission,
@@ -342,7 +338,7 @@ fun PushSection(
 
         if (!hasPermission) {
             Spacer(modifier = Modifier.height(DemoLayout.gap))
-            PrimaryButton(text = "PROMPT PUSH", onClick = onPromptPush, testTag = "prompt_push_button")
+            PrimaryButton(text = "Prompt Push", onClick = onPromptPush, testTag = "prompt_push_button")
         }
     }
 }
@@ -365,11 +361,15 @@ fun SendPushSection(
             sectionKey = "send_push",
             onInfoClick = onInfoClick,
         ) {
-            PrimaryButton(text = "SIMPLE", onClick = onSimpleClick, testTag = "send_simple_button")
-            PrimaryButton(text = "WITH IMAGE", onClick = onImageClick, testTag = "send_image_button")
-            PrimaryButton(text = "WITH SOUND", onClick = onSoundClick, testTag = "send_sound_button")
-            PrimaryButton(text = "CUSTOM", onClick = { customOpen = true }, testTag = "send_custom_button")
-            OutlineButton(text = "CLEAR ALL", onClick = onClearAllClick, testTag = "clear_all_button")
+            ButtonGrid(
+                listOf(
+                    GridAction("Simple", onSimpleClick, "send_simple_button"),
+                    GridAction("With Image", onImageClick, "send_image_button"),
+                    GridAction("With Sound", onSoundClick, "send_sound_button", ButtonStyle.Secondary),
+                    GridAction("Custom", { customOpen = true }, "send_custom_button", ButtonStyle.Secondary),
+                    GridAction("Clear All", onClearAllClick, "clear_all_button", ButtonStyle.Secondary),
+                ),
+            )
         }
     }
 
@@ -399,7 +399,7 @@ fun NotificationExtensionSection(
                 testTag = "nse_enabled_toggle",
                 contentDescription = "Enable notification service extension",
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             ToggleRow(
                 label = "Apply Extender",
                 description = "Prefix the title with [NSE] through a NotificationCompat.Extender",
@@ -409,7 +409,7 @@ fun NotificationExtensionSection(
                 testTag = "nse_extender_toggle",
                 contentDescription = "Apply notification extender",
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             ToggleRow(
                 label = "Force High Importance Channel",
                 description = "Move every notification onto an app-owned IMPORTANCE_HIGH channel",
@@ -419,7 +419,7 @@ fun NotificationExtensionSection(
                 testTag = "nse_high_importance_toggle",
                 contentDescription = "Force high importance channel",
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             ToggleRow(
                 label = "Delay Display",
                 description = "preventDefault(), then display() five seconds later",
@@ -429,7 +429,7 @@ fun NotificationExtensionSection(
                 testTag = "nse_delay_toggle",
                 contentDescription = "Delay notification display",
             )
-            HorizontalDivider(color = OsDivider, modifier = Modifier.padding(vertical = DemoLayout.gap))
+            CardDivider()
             ToggleRow(
                 label = "Discard",
                 description = "preventDefault(true). Takes precedence over the switches above",
@@ -463,6 +463,13 @@ fun InAppMessagingSection(
     }
 }
 
+private val PrimaryInAppMessageTypes = setOf(
+    InAppMessageType.TOP_BANNER,
+    InAppMessageType.CENTER_MODAL,
+    InAppMessageType.BOTTOM_BANNER,
+    InAppMessageType.FULL_SCREEN,
+)
+
 @Composable
 fun SendInAppMessageSection(
     onSendMessage: (InAppMessageType) -> Unit,
@@ -475,23 +482,16 @@ fun SendInAppMessageSection(
             sectionKey = "send_iam",
             onInfoClick = onInfoClick,
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = DemoLayout.pagePadding, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(DemoLayout.gap),
-            ) {
-                InAppMessageType.entries.chunked(2).forEach { rowTypes ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(DemoLayout.gap)) {
-                        rowTypes.forEach { type ->
-                            GridPrimaryButton(
-                                text = type.title,
-                                onClick = { onSendMessage(type) },
-                                modifier = Modifier.weight(1f),
-                                testTag = "send_iam_${type.triggerValue}_button",
-                            )
-                        }
-                    }
-                }
-            }
+            ButtonGrid(
+                InAppMessageType.entries.map { type ->
+                    GridAction(
+                        type.title,
+                        { onSendMessage(type) },
+                        "send_iam_${type.triggerValue}_button",
+                        if (type in PrimaryInAppMessageTypes) ButtonStyle.Primary else ButtonStyle.Secondary,
+                    )
+                },
+            )
         }
     }
 }
@@ -517,11 +517,11 @@ fun AliasesSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "ADD ALIAS", onClick = { addOpen = true }, testTag = "add_alias_button")
-        PrimaryButton(
-            text = "ADD MULTIPLE ALIASES",
-            onClick = { addMultipleOpen = true },
-            testTag = "add_multiple_aliases_button",
+        ButtonGrid(
+            listOf(
+                GridAction("Add Alias", { addOpen = true }, "add_alias_button"),
+                GridAction("Add Aliases", { addMultipleOpen = true }, "add_multiple_aliases_button", ButtonStyle.Secondary),
+            ),
         )
     }
 
@@ -575,7 +575,7 @@ fun EmailsSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "ADD EMAIL", onClick = { addOpen = true }, testTag = "add_email_button")
+        PrimaryButton(text = "Add Email", onClick = { addOpen = true }, testTag = "add_email_button")
     }
 
     if (addOpen) {
@@ -613,7 +613,7 @@ fun SmsSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "ADD SMS", onClick = { addOpen = true }, testTag = "add_sms_button")
+        PrimaryButton(text = "Add SMS", onClick = { addOpen = true }, testTag = "add_sms_button")
     }
 
     if (addOpen) {
@@ -655,20 +655,14 @@ fun TagsSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "ADD TAG", onClick = { addOpen = true }, testTag = "add_tag_button")
-        PrimaryButton(
-            text = "ADD MULTIPLE TAGS",
-            onClick = { addMultipleOpen = true },
-            testTag = "add_multiple_tags_button",
+        ButtonGrid(
+            listOfNotNull(
+                GridAction("Add Tag", { addOpen = true }, "add_tag_button"),
+                GridAction("Add Tags", { addMultipleOpen = true }, "add_multiple_tags_button", ButtonStyle.Secondary),
+                GridAction("Remove Tags", { removeOpen = true }, "remove_tags_button", ButtonStyle.Secondary)
+                    .takeIf { tags.isNotEmpty() },
+            ),
         )
-
-        if (tags.isNotEmpty()) {
-            DestructiveButton(
-                text = "REMOVE TAGS",
-                onClick = { removeOpen = true },
-                testTag = "remove_tags_button",
-            )
-        }
     }
 
     if (addOpen) {
@@ -725,7 +719,7 @@ fun OutcomeSection(
             sectionKey = "outcomes",
             onInfoClick = onInfoClick,
         ) {
-            PrimaryButton(text = "SEND OUTCOME", onClick = { open = true }, testTag = "send_outcome_button")
+            PrimaryButton(text = "Send Outcome", onClick = { open = true }, testTag = "send_outcome_button")
         }
     }
 
@@ -775,25 +769,17 @@ fun TriggersSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "ADD TRIGGER", onClick = { addOpen = true }, testTag = "add_trigger_button")
-        PrimaryButton(
-            text = "ADD MULTIPLE TRIGGERS",
-            onClick = { addMultipleOpen = true },
-            testTag = "add_multiple_triggers_button",
+        val hasTriggers = triggers.isNotEmpty()
+        ButtonGrid(
+            listOfNotNull(
+                GridAction("Add Trigger", { addOpen = true }, "add_trigger_button"),
+                GridAction("Add Triggers", { addMultipleOpen = true }, "add_multiple_triggers_button", ButtonStyle.Secondary),
+                GridAction("Remove Triggers", { removeOpen = true }, "remove_triggers_button", ButtonStyle.Secondary)
+                    .takeIf { hasTriggers },
+                GridAction("Clear All", onClearAll, "clear_triggers_button", ButtonStyle.Secondary)
+                    .takeIf { hasTriggers },
+            ),
         )
-
-        if (triggers.isNotEmpty()) {
-            DestructiveButton(
-                text = "REMOVE TRIGGERS",
-                onClick = { removeOpen = true },
-                testTag = "remove_triggers_button",
-            )
-            DestructiveButton(
-                text = "CLEAR ALL TRIGGERS",
-                onClick = onClearAll,
-                testTag = "clear_triggers_button",
-            )
-        }
     }
 
     if (addOpen) {
@@ -848,7 +834,7 @@ fun CustomEventsSection(
             sectionKey = "custom_events",
             onInfoClick = onInfoClick,
         ) {
-            PrimaryButton(text = "TRACK EVENT", onClick = { open = true }, testTag = "track_event_button")
+            PrimaryButton(text = "Track Event", onClick = { open = true }, testTag = "track_event_button")
         }
     }
 
@@ -886,14 +872,16 @@ fun LocationSection(
             )
         }
         Spacer(modifier = Modifier.height(DemoLayout.gap))
-        PrimaryButton(text = "PROMPT LOCATION", onClick = onPromptLocation, testTag = "prompt_location_button")
-        PrimaryButton(
-            text = "CHECK LOCATION",
-            onClick = {
-                val shared = onCheckLocationShared()
-                snackbar.show("Location shared: $shared")
-            },
-            testTag = "check_location_button",
+        ButtonGrid(
+            listOf(
+                GridAction("Prompt Location", onPromptLocation, "prompt_location_button"),
+                GridAction(
+                    text = "Check Location",
+                    onClick = { snackbar.show("Location shared: ${onCheckLocationShared()}") },
+                    testTag = "check_location_button",
+                    style = ButtonStyle.Secondary,
+                ),
+            ),
         )
     }
 }
