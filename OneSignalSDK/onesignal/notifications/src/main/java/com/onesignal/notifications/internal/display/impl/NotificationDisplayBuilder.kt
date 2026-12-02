@@ -13,6 +13,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.onesignal.common.AndroidUtils
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.notifications.internal.bundle.impl.NotificationBundleProcessor
 import com.onesignal.notifications.internal.channels.INotificationChannelManager
@@ -31,6 +32,7 @@ import java.util.Arrays
 internal class NotificationDisplayBuilder(
     private val _applicationService: IApplicationService,
     private val _notificationChannelManager: INotificationChannelManager,
+    private val _configModelStore: ConfigModelStore,
 ) : INotificationDisplayBuilder {
     private val notificationDismissedClass: Class<*> = NotificationDismissReceiver::class.java
 
@@ -279,12 +281,17 @@ internal class NotificationDisplayBuilder(
     }
 
     private fun getBitmapFromURL(location: String): Bitmap? {
-        try {
-            return BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
+        // A download is a request, so it waits for privacy consent. The notification shows without the image.
+        if (_configModelStore.model.isAwaitingConsent) {
+            Logging.debug("Notification image not downloaded, privacy consent is required and not given")
+            return null
+        }
+        return try {
+            BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
         } catch (t: Throwable) {
             Logging.warn("Could not download image!", t)
+            null
         }
-        return null
     }
 
     private fun getBitmap(name: String?): Bitmap? {

@@ -28,8 +28,10 @@
     <ID>ConstructorParameterNaming:NotificationClickEvent.kt$NotificationClickEvent$private val _notification: Notification</ID>
     <ID>ConstructorParameterNaming:NotificationClickEvent.kt$NotificationClickEvent$private val _result: NotificationClickResult</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayBuilder.kt$NotificationDisplayBuilder$private val _applicationService: IApplicationService</ID>
+    <ID>ConstructorParameterNaming:NotificationDisplayBuilder.kt$NotificationDisplayBuilder$private val _configModelStore: ConfigModelStore</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayBuilder.kt$NotificationDisplayBuilder$private val _notificationChannelManager: INotificationChannelManager</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayer.kt$NotificationDisplayer$private val _applicationService: IApplicationService</ID>
+    <ID>ConstructorParameterNaming:NotificationDisplayer.kt$NotificationDisplayer$private val _configModelStore: ConfigModelStore</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayer.kt$NotificationDisplayer$private val _notificationDisplayBuilder: INotificationDisplayBuilder</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayer.kt$NotificationDisplayer$private val _notificationLimitManager: INotificationLimitManager</ID>
     <ID>ConstructorParameterNaming:NotificationDisplayer.kt$NotificationDisplayer$private val _summaryNotificationDisplayer: ISummaryNotificationDisplayer</ID>
