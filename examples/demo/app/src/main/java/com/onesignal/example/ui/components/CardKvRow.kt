@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -89,28 +88,28 @@ fun CardKvRow(
                 .optionalTestTag(valueTestTag),
         )
         if (copyable && shownValue != null) {
-            Spacer(modifier = Modifier.width(1.dp))
+            Spacer(modifier = Modifier.width(CopyGap))
             CopyButton(label = label, value = shownValue)
         }
     }
 }
 
 private val CopyIconSize = 14.dp
-private val CopyButtonSize = 24.dp
+private val CopyButtonHeight = 24.dp
+private val CopyGap = 8.dp
 
 @Composable
 private fun CopyButton(label: String, value: String) {
     val clipboard = LocalClipboardManager.current
     val snackbar = LocalSnackbarController.current
-    // Kept at row height so the row doesn't grow; Compose still extends the touch area to 48dp.
-    // The offset lines the glyph up with the card's right padding.
+    // Hugs the glyph so the gap and right padding are exact; Compose still extends the touch
+    // area to 48dp.
     Box(
         modifier = Modifier
-            .offset(x = (CopyButtonSize - CopyIconSize) / 2)
-            .size(CopyButtonSize)
+            .size(width = CopyIconSize, height = CopyButtonHeight)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
-                indication = rememberRipple(bounded = false, radius = CopyButtonSize * 2 / 3),
+                indication = rememberRipple(bounded = false, radius = CopyButtonHeight * 2 / 3),
                 role = Role.Button,
                 onClickLabel = "Copy $label",
             ) {
