@@ -8,12 +8,14 @@ import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.backend.IParamsBackendService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.subscriptions.ISubscriptionManager
 import kotlinx.coroutines.delay
 import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * This is responsible for refreshing the parameters of the current OneSignal appId, whenever
@@ -21,12 +23,24 @@ import java.net.HttpURLConnection
  *
  * 1. The SDK has been started and an appId first assigned.
  * 2. The SDK has had it's appId changed.
+ * 3. Privacy consent has been given, or is no longer required, after a start that had to skip it.
+ *
+ * Nothing is fetched while privacy consent is required and not given.
  */
 internal class ConfigModelStoreListener(
     private val _configModelStore: ConfigModelStore,
     private val _paramsBackendService: IParamsBackendService,
     private val _subscriptionManager: ISubscriptionManager,
 ) : IStartableService, ISingletonModelStoreChangeHandler<ConfigModel> {
+    /**
+     * Waits out the backoff between failed fetches. Test-only override, kept out of the constructor
+     * so the IoC's reflection-based resolver still finds only service parameters.
+     */
+    internal var retryDelay: suspend (Long) -> Unit = { delay(it) }
+
+    /** Numbers each fetch, so a retry loop can tell when a later fetch has taken its place. */
+    private val fetchGeneration = AtomicInteger()
+
     override fun start() {
         _configModelStore.subscribe(this)
         fetchParams()
@@ -36,7 +50,9 @@ internal class ConfigModelStoreListener(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (args.property != ConfigModel::appId.name) {
+        // The end of a wait for consent needs a fetch as much as a new appId does. The one at
+        // start was skipped, and without it a fresh install never hydrates in this process.
+        if (args.property != ConfigModel::appId.name && !_configModelStore.model.consentWaitEnded(args)) {
             return
         }
 
@@ -61,12 +77,24 @@ internal class ConfigModelStoreListener(
             return
         }
 
+        if (_configModelStore.model.isAwaitingConsent) {
+            Logging.debug("ConfigModelListener: not fetching parameters, privacy consent is required and not given")
+            return
+        }
+
+        val generation = fetchGeneration.incrementAndGet()
+
         suspendifyOnIO {
             Logging.debug("ConfigModelListener: fetching parameters for appId: $appId")
 
             var androidParamsRetries = 0
             var success = false
             do {
+                if (isRetryOver(generation)) {
+                    Logging.debug("ConfigModelListener: no longer fetching parameters for appId: $appId")
+                    return@suspendifyOnIO
+                }
+
                 try {
                     val params = _paramsBackendService.fetchParams(appId, _subscriptionManager.subscriptions.push.id.ifEmpty { null })
 
@@ -129,13 +157,20 @@ internal class ConfigModelStoreListener(
 
                         Logging.info("Failed to get Android parameters, trying again in " + sleepTime / 1000 + " seconds.")
 
-                        delay(sleepTime.toLong())
+                        retryDelay(sleepTime.toLong())
                         androidParamsRetries++
                     }
                 }
             } while (!success)
         }
     }
+
+    /**
+     * Checked before every attempt, so the loop ends once consent goes missing during a backoff.
+     * It also ends once a later fetch has started. A withdrawal followed by a grant inside one
+     * backoff starts a fetch of its own, and the two must not retry side by side.
+     */
+    private fun isRetryOver(generation: Int): Boolean = _configModelStore.model.isAwaitingConsent || generation != fetchGeneration.get()
 
     companion object {
         private const val INCREASE_BETWEEN_RETRIES = 10000
