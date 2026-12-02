@@ -124,10 +124,19 @@ internal class OperationRepo(
     @Volatile
     private var isInForeground: () -> Boolean = { true }
 
+    // Absent/off = legacy daemon execute. Wired from OperationRetryTrigger to
+    // FeatureFlag.SDK_OPREPO_BACKGROUND_HOLD.
+    @Volatile
+    private var holdBackgroundHttp: () -> Boolean = { false }
+
     internal var jitter: () -> Double = { Random.nextDouble(MIN_JITTER, 1.0) }
 
     internal fun bindIsInForeground(isInForeground: () -> Boolean) {
         this.isInForeground = isInForeground
+    }
+
+    internal fun bindHoldBackgroundHttp(enabled: () -> Boolean) {
+        this.holdBackgroundHttp = enabled
     }
 
     private val initialized = CompletableDeferred<Unit>()
@@ -139,9 +148,11 @@ internal class OperationRepo(
     /**
      * Ask SyncJob to wake when there is queued work. BackgroundManager clamps delays below
      * 5s up to 5s, which matches the default opRepoExecutionInterval batching window.
+     * Null when [holdBackgroundHttp] is off so we do not change SyncJob scheduling.
      */
     override val scheduleBackgroundRunIn: Long?
         get() {
+            if (!holdBackgroundHttp()) return null
             val now = _time.elapsedRealtimeMillis
             return synchronized(queue) {
                 if (queue.isEmpty()) {
@@ -162,8 +173,10 @@ internal class OperationRepo(
     /**
      * Drain due ops while SyncJob holds the process. The forever loop is the only execute
      * path; this arms a hold, force-wakes it, and waits until it has nothing left to run.
+     * No-op when [holdBackgroundHttp] is off (interface stays registered either way).
      */
     override suspend fun backgroundRun() {
+        if (!holdBackgroundHttp()) return
         awaitInitialized()
         if (!hasQueuedOperations()) return
 
@@ -411,6 +424,7 @@ internal class OperationRepo(
     }
 
     private fun isExecutionAllowed(): Boolean {
+        if (!holdBackgroundHttp()) return true
         return isInForeground() || backgroundExecutionHold.get()
     }
 

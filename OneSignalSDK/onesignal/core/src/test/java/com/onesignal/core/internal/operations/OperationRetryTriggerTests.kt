@@ -3,8 +3,10 @@ package com.onesignal.core.internal.operations
 import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.device.IConnectivityMonitor
+import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.operations.impl.OperationRetryTrigger
+import com.onesignal.features.FeatureFlag
 import io.kotest.core.spec.style.FunSpec
 import io.mockk.every
 import io.mockk.just
@@ -27,8 +29,18 @@ private class TriggerMocks {
             every { addOnlineHandler(capture(onOnline)) } just runs
         }
     val operationRepo = mockk<OperationRepo>(relaxed = true)
+    val featureManager =
+        mockk<IFeatureManager> {
+            every { isEnabled(FeatureFlag.SDK_OPREPO_BACKGROUND_HOLD) } returns false
+        }
 
-    fun start() = OperationRetryTrigger(applicationService, connectivityMonitor, operationRepo).start()
+    fun start() =
+        OperationRetryTrigger(
+            applicationService,
+            connectivityMonitor,
+            operationRepo,
+            featureManager,
+        ).start()
 }
 
 class OperationRetryTriggerTests : FunSpec({

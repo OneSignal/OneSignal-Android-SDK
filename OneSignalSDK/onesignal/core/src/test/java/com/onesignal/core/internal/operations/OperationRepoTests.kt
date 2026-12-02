@@ -87,6 +87,7 @@ private class Mocks {
     var identityVerificationService = CoreInternalMocks.identityVerificationService()
 
     val inForeground = AtomicBoolean(true)
+    val holdBackgroundHttp = AtomicBoolean(false)
 
     val operationRepo: OperationRepo by lazy {
         spyk(
@@ -100,7 +101,10 @@ private class Mocks {
                 identityVerificationService,
             ),
             recordPrivateCalls = true,
-        ).also { it.bindIsInForeground { inForeground.get() } }
+        ).also {
+            it.bindIsInForeground { inForeground.get() }
+            it.bindHoldBackgroundHttp { holdBackgroundHttp.get() }
+        }
     }
 }
 
@@ -1654,43 +1658,25 @@ class OperationRepoTests : FunSpec({
         verify(exactly = 1) { mocks.operationModelStore.remove(opId) }
     }
 
-    test("scheduleBackgroundRunIn is null when the queue is empty") {
+    test("scheduleBackgroundRunIn is null when hold flag is off even with queued work") {
         val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(false)
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
         mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
     }
 
-    test("scheduleBackgroundRunIn is 0 when the queue has due work") {
+    test("scheduleBackgroundRunIn is 0 when hold flag is on and the queue has due work") {
         val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
         mocks.operationRepo.enqueue(mockOperation())
         mocks.waitForInternalEnqueue()
         mocks.operationRepo.scheduleBackgroundRunIn shouldBe 0L
     }
 
-    test("backgrounded repo does not execute until backgroundRun holds the process") {
-        val mocks = Mocks()
-        mocks.configModelStore.model.opRepoExecutionInterval = 10
-        mocks.inForeground.set(false)
-        val executed = CompletableDeferred<Unit>()
-        coEvery { mocks.executor.execute(any()) } coAnswers {
-            executed.complete(Unit)
-            ExecutionResponse(ExecutionResult.SUCCESS)
-        }
-
-        mocks.operationRepo.start()
-        mocks.operationRepo.enqueue(mockOperation())
-        mocks.waitForInternalEnqueue()
-
-        withTimeoutOrNull(200) { executed.await() }.shouldBeNull()
-        coVerify(exactly = 0) { mocks.executor.execute(any()) }
-
-        mocks.operationRepo.backgroundRun()
-
-        withTimeoutOrNull(1_000) { executed.await() } shouldBe Unit
-        coVerify(atLeast = 1) { mocks.executor.execute(any()) }
-    }
-
     test("foregrounding after a background wait allows execution without backgroundRun") {
         val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
         mocks.configModelStore.model.opRepoExecutionInterval = 10
         mocks.inForeground.set(false)
         val executed = CompletableDeferred<Unit>()
@@ -1708,6 +1694,61 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.forceExecuteOperations()
 
         withTimeoutOrNull(1_000) { executed.await() } shouldBe Unit
+    }
+
+    // Hangup sequence: property op flush=false in foreground, background during batching window.
+    test("hold flag off: property op HTTP starts unprotected after backgrounding") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(false)
+        val batchMs = 50L
+        mocks.configModelStore.model.opRepoExecutionInterval = batchMs
+        mocks.inForeground.set(true)
+        val executed = CompletableDeferred<Unit>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executed.complete(Unit)
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(), flush = false)
+        mocks.waitForInternalEnqueue()
+        mocks.inForeground.set(false)
+
+        withTimeoutOrNull(batchMs * 4) { executed.await() } shouldBe Unit
+        coVerify(exactly = 1) { mocks.executor.execute(any()) }
+        mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+    }
+
+    test("hold flag on: property op does not HTTP after backgrounding until SyncJob holds") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        val batchMs = 50L
+        mocks.configModelStore.model.opRepoExecutionInterval = batchMs
+        mocks.inForeground.set(true)
+        val executed = CompletableDeferred<Unit>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executed.complete(Unit)
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(), flush = false)
+        mocks.waitForInternalEnqueue()
+        mocks.inForeground.set(false)
+
+        withTimeoutOrNull(batchMs * 4) { executed.await() }.shouldBeNull()
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 1
+        mocks.operationRepo.scheduleBackgroundRunIn shouldBe 0L
+
+        mocks.operationRepo.forceExecuteOperations()
+        withTimeoutOrNull(batchMs * 2) { executed.await() }.shouldBeNull()
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+
+        mocks.operationRepo.backgroundRun()
+        withTimeoutOrNull(1_000) { executed.await() } shouldBe Unit
+        coVerify(exactly = 1) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 0
     }
 }) {
     companion object {
