@@ -84,10 +84,11 @@ internal class HttpClient(
         timeout: Int,
         headers: OptionalHeaders?,
     ): HttpResponse {
-        // If privacy consent is required but not yet given, any non-GET request should be blocked.
-        if (method != null && _configModelStore.model.consentRequired == true && _configModelStore.model.consentGiven != true) {
+        // No request goes out while privacy consent is required and not given, GETs included.
+        // Callers are expected to hold their work back before reaching here; this is the last check.
+        if (_configModelStore.model.isAwaitingConsent) {
             Logging.warn(
-                "$method `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
+                "${method ?: "GET"} `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
             )
             return HttpResponse(0, null, null)
         }
