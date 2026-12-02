@@ -7,6 +7,7 @@ import com.onesignal.example.data.model.NotificationType
 import com.onesignal.example.data.network.OneSignalService
 import com.onesignal.example.data.network.UserData
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.onesignal.example.util.DemoLog
 
@@ -15,9 +16,12 @@ import com.onesignal.example.util.DemoLog
  * All methods are suspend functions to be called from coroutines on background threads.
  */
 class OneSignalRepository {
+    private val switchDelayMs = 10_000L
 
     // User operations
     suspend fun loginUser(externalUserId: String, jwtToken: String? = null) = withContext(Dispatchers.IO) {
+        DemoLog.d("Delaying login by ${switchDelayMs}ms, background the app now")
+        delay(switchDelayMs)
         DemoLog.d("Logging in user with externalUserId: $externalUserId, jwt: ${if (jwtToken != null) "provided" else "none"}")
         OneSignal.login(externalUserId, jwtToken)
         DemoLog.d("Logged in user with onesignalId: ${OneSignal.User.onesignalId}")
@@ -48,6 +52,8 @@ class OneSignalRepository {
     }
 
     suspend fun logoutUser() = withContext(Dispatchers.IO) {
+        DemoLog.d("Delaying logout by ${switchDelayMs}ms, background the app now")
+        delay(switchDelayMs)
         DemoLog.d("Logging out user")
         OneSignal.logout()
     }
