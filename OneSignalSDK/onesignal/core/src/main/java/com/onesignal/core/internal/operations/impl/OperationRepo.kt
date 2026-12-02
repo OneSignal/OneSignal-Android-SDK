@@ -1,9 +1,13 @@
 package com.onesignal.core.internal.operations.impl
 
 import com.onesignal.common.IDManager
+import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
+import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
 import com.onesignal.core.internal.operations.ExecutionResult
@@ -163,6 +167,7 @@ internal class OperationRepo(
         _identityVerificationService.setOnJwtConfigHydratedHandler { ivRequired ->
             onJwtConfigHydrated(ivRequired)
         }
+        _configModelStore.subscribe(consentChangeHandler)
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
             loadSavedOperations()
@@ -338,6 +343,31 @@ internal class OperationRepo(
             }
         }
     }
+
+    /**
+     * Wakes the loop when privacy consent is given or no longer required, so the operations
+     * [getNextOps] held back are looked at again. A wake is not a force. Retry backoffs stand and
+     * the batching wait applies, as it does for the saved operations of a cold start. Listening on
+     * the model covers every way the app can set consent.
+     */
+    private val consentChangeHandler =
+        object : ISingletonModelStoreChangeHandler<ConfigModel> {
+            override fun onModelReplaced(
+                model: ConfigModel,
+                tag: String,
+            ) {
+                // A HYDRATE releases the queue through onJwtConfigHydrated.
+            }
+
+            override fun onModelUpdated(
+                args: ModelChangedArgs,
+                tag: String,
+            ) {
+                if (_configModelStore.model.consentWaitEnded(args)) {
+                    waiter.wake(LoopWaiterMessage(false))
+                }
+            }
+        }
 
     override fun forceExecuteOperations() {
         val now = _time.elapsedRealtimeMillis
@@ -608,7 +638,11 @@ internal class OperationRepo(
         // "initialized" while `useIdentityVerification` is still UNKNOWN. Gating on UNKNOWN
         // directly is correct because the IV-aware backend ships alongside this SDK — every
         // successful HYDRATE will populate the field with REQUIRED or NOT_REQUIRED.
-        if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) {
+        //
+        // The same return covers privacy consent. Nothing is sent while consent is required and not
+        // given, the queue is kept as it is, and [consentChangeHandler] wakes the loop when that ends.
+        val config = _configModelStore.model
+        if (config.useIdentityVerification == JwtRequirement.UNKNOWN || config.isAwaitingConsent) {
             return null
         }
 

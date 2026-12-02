@@ -94,15 +94,11 @@ internal class OneSignalImpV2 : IOneSignal,
                 _consentGiven == true
             }
         set(value) {
-            val grantedNow =
-                synchronized(configLock) {
-                    val oldValue = _consentGiven
-                    _consentGiven = value
-                    if (configApplied) configModel.consentGiven = value
-                    configApplied && oldValue != value && value
-                }
-            if (grantedNow) {
-                operationRepo.forceExecuteOperations()
+            synchronized(configLock) {
+                _consentGiven = value
+                // No force here. The queue, the params fetch and the other consent listeners react
+                // to this property on the model, and the queue goes out as it does at cold start.
+                if (configApplied) configModel.consentGiven = value
             }
         }
 

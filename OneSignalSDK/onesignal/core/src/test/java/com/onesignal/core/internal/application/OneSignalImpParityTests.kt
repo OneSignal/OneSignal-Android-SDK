@@ -6,6 +6,8 @@ import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.IOneSignal
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.operations.IOperationRepo
+import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.OneSignalImp
@@ -13,6 +15,7 @@ import com.onesignal.internal.OneSignalImpV2
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.runBlocking
 
 /**
  * Runs the same scenario on the legacy and the never-crash implementation and compares what the app
@@ -164,6 +167,55 @@ class OneSignalImpParityTests : FunSpec({
             os.isInitialized shouldBe true
             os.appIdInConfig() shouldBe "cachedAppId"
             listOf(result, os.isInitialized, os.appIdInConfig())
+        }
+    }
+
+    // ===== Privacy consent (SDK-5831) =====
+    // The two implementations hold the app's consent in their own fields until init copies it into
+    // the config model, and each has its own setters. What follows a consent change is driven by
+    // the model, so the two must agree on when the model has the value and on what the setter does.
+
+    /** Whether something forced the operation queue since [arm] last cleared the mark. */
+    fun IOneSignal.queueWasForced(arm: Boolean = false): Boolean {
+        val repo = (this as IServiceProvider).getService(IOperationRepo::class.java) as OperationRepo
+        val forced = OperationRepo::class.java.getDeclaredField("forcedDuringExecute").apply { isAccessible = true }
+        return synchronized(repo.queue) {
+            if (arm) forced.set(repo, false)
+            forced.get(repo) as Boolean
+        }
+    }
+
+    // The setter used to call forceExecuteOperations, which ended every retry backoff and flushed
+    // on whatever config was cached. A grant now only wakes the queue. Consent is required here
+    // so that nothing was fetched at init and no hydrate is on its way to force the queue itself.
+    test("giving consent through the property does not force the operation queue") {
+        parity { os, context ->
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+            os.queueWasForced(arm = true)
+
+            os.consentGiven = true
+
+            val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced()) shouldBe listOf(true, true, false)
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced())
+        }
+    }
+
+    // The suspend setter is its own code path on the legacy implementation.
+    test("giving consent through the suspend setter does not force the operation queue") {
+        parity { os, context ->
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+            os.queueWasForced(arm = true)
+
+            runBlocking { os.setConsentGiven(true) }
+
+            val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced()) shouldBe listOf(true, true, false)
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced())
         }
     }
 })

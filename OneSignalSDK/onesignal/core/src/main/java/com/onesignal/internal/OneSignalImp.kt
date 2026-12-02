@@ -103,13 +103,11 @@ internal class OneSignalImp : IOneSignal,
                 _consentGiven == true
             }
         set(value) {
-            val oldValue = _consentGiven
             _consentGiven = value
             if (isInitialized) {
+                // No force here. The queue, the params fetch and the other consent listeners react
+                // to this property on the model, and the queue goes out as it does at cold start.
                 configModel.consentGiven = value
-                if (oldValue != value && value) {
-                    operationRepo.forceExecuteOperations()
-                }
             }
         }
 
@@ -761,12 +759,8 @@ internal class OneSignalImp : IOneSignal,
 
     override suspend fun setConsentGiven(value: Boolean) =
         withContext(ioDispatcher) {
-            val oldValue = _consentGiven
             _consentGiven = value
             configModel.consentGiven = value
-            if (oldValue != value && value) {
-                operationRepo.forceExecuteOperations()
-            }
         }
 
     override suspend fun getDisableGMSMissingPrompt(): Boolean =
