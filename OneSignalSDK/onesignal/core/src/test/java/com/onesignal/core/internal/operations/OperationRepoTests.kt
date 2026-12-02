@@ -1076,6 +1076,8 @@ class OperationRepoTests : FunSpec({
 
         // Then
         response shouldBe true
+        // Waiters wake before the post-create delay runs on the loop thread.
+        coVerify(timeout = 1_000) { mocks.operationRepo.delayForPostCreate(any()) }
         coVerifyOrder {
             // ensure the order: IDs are translated, operation removed from the store, then delay for postCreateDelay
             operation.translateIds(idTranslation)
