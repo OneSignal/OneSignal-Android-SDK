@@ -21,6 +21,7 @@ import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.language.ILanguageContext
 import com.onesignal.core.internal.startup.IStartableService
@@ -195,22 +196,28 @@ internal class InAppMessagesManager(
             // transition; a redundant `paused = false` should not mutate the queue.
             if (wasPaused && !value) {
                 suspendifyOnDefault {
-                    // Messages queued while paused are parked in the display queue. Unpausing
-                    // should only resume delivery for messages that are still eligible, so drop
-                    // entries whose triggers no longer evaluate true, whose end time has passed,
-                    // or that were dismissed, before re-evaluating and draining the queue.
-                    messageDisplayQueueMutex.withLock {
-                        messageDisplayQueue.removeAll {
-                            !_triggerController.evaluateMessageTriggers(it) ||
-                                it.isFinished ||
-                                dismissedMessages.contains(it.messageId)
-                        }
-                    }
-                    evaluateInAppMessages()
-                    attemptToShowInAppMessage()
+                    resumeDisplayQueue()
                 }
             }
         }
+
+    /**
+     * Messages queued while display was held back, by [paused] or by missing privacy consent, are
+     * parked in the display queue. Resuming should only deliver messages that are still eligible,
+     * so drop entries whose triggers no longer evaluate true, whose end time has passed, or that
+     * were dismissed, before re-evaluating and draining the queue.
+     */
+    private suspend fun resumeDisplayQueue() {
+        messageDisplayQueueMutex.withLock {
+            messageDisplayQueue.removeAll {
+                !_triggerController.evaluateMessageTriggers(it) ||
+                    it.isFinished ||
+                    dismissedMessages.contains(it.messageId)
+            }
+        }
+        evaluateInAppMessages()
+        attemptToShowInAppMessage()
+    }
 
     override fun start() {
         val tempDismissedSet = _prefs.dismissedMessagesId
@@ -272,6 +279,17 @@ internal class InAppMessagesManager(
         args: ModelChangedArgs,
         tag: String,
     ) {
+        // Privacy consent was given or is no longer required. Nothing was fetched or shown while
+        // it was missing, so show what is parked in the display queue and fetch, without waiting
+        // for the next session.
+        if (_configModelStore.model.consentWaitEnded(args)) {
+            suspendifyOnDefault {
+                resumeDisplayQueue()
+            }
+            fetchMessagesWhenConditionIsMet()
+            return
+        }
+
         if (args.property != ConfigModel::appId.name) {
             return
         }
@@ -328,6 +346,12 @@ internal class InAppMessagesManager(
 
     // called when a new push subscription is added, or the app id is updated, or a new session starts
     private suspend fun fetchMessages(rywData: RywData) {
+        // Nothing is fetched while privacy consent is required and not given. Checked before
+        // lastTimeFetchedIAMs is stamped, so the skip does not delay the fetch that follows the grant.
+        if (_configModelStore.model.isAwaitingConsent) {
+            return
+        }
+
         // We only want to fetch IAMs if we know the app is in the
         // foreground, as we don't want to do this for background
         // events (such as push received), wasting resources for
@@ -552,7 +576,13 @@ internal class InAppMessagesManager(
         messageDisplayQueueMutex.withLock {
             Logging.debug("InAppMessagesManager.attemptToShowInAppMessage: $messageDisplayQueue")
             // If there are IAMs in the queue and nothing showing, show first in the queue
-            if (paused) {
+            if (_configModelStore.model.isAwaitingConsent) {
+                // Showing a message downloads its content. Left in the queue, it shows once consent
+                // is given; dequeued, the refused download would end with it marked as dismissed.
+                Logging.debug(
+                    "InAppMessagesManager.attemptToShowInAppMessage: Privacy consent is required and not given, in app messages will not be shown!",
+                )
+            } else if (paused) {
                 Logging.debug(
                     "InAppMessagesManager.attemptToShowInAppMessage: In app messaging is currently paused, in app messages will not be shown!",
                 )
