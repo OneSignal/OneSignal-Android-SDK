@@ -1222,18 +1222,13 @@ class InAppMessagesManagerTests : FunSpec({
             coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
         }
 
-        // SDK-5831. While privacy consent is required and not given, in-app messages are neither
-        // fetched nor shown. Both used to reach the network, because the list and the message
-        // HTML are GETs, which the client let through without consent.
         context("Privacy Consent") {
-            /** The event the config store delivers when the app sets a consent property. */
             fun consentChange(
                 property: String,
                 oldValue: Boolean?,
                 newValue: Boolean?,
             ) = ModelChangedArgs(mocks.configModelStore.model, property, property, oldValue, newValue)
 
-            /** Everything a fetch and a display need, with one message that qualifies once [qualifies] says so. */
             fun readyToFetch(
                 message: InAppMessage,
                 qualifies: () -> Boolean,
@@ -1251,94 +1246,68 @@ class InAppMessagesManagerTests : FunSpec({
             }
 
             test("messages are not fetched while consent is required and not given") {
-                // Given
                 readyToFetch(mocks.createInAppMessage()) { true }
                 mocks.configModelStore.model.consentRequired = true
 
-                // When - every trigger that leads to a fetch
                 mocks.inAppMessagesManager.onSessionStarted()
                 mocks.inAppMessagesManager.onModelReplaced(ConfigModel(), "tag")
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
                 coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
             }
 
-            // The skip has to come before the fetch is time-stamped. A skipped fetch that counted
-            // toward fetchIAMMinInterval would make the real one, right after consent, wait 30 seconds.
             test("a fetch skipped for consent does not delay the fetch that follows the grant") {
-                // Given - the clock does not move, so any stamp would throttle the second fetch
                 readyToFetch(mocks.createInAppMessage()) { false }
                 mocks.configModelStore.model.consentRequired = true
                 mocks.inAppMessagesManager.onSessionStarted()
                 awaitIO()
                 coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
 
-                // When
                 mocks.configModelStore.model.consentGiven = true
                 mocks.inAppMessagesManager.onSessionStarted()
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
             }
 
             test("giving consent fetches messages without waiting for the next session") {
-                // Given
                 readyToFetch(mocks.createInAppMessage()) { false }
                 mocks.configModelStore.model.consentRequired = true
 
-                // When
                 mocks.configModelStore.model.consentGiven = true
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, null, true), "tag")
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
             }
 
             test("dropping the consent requirement fetches messages") {
-                // Given
                 readyToFetch(mocks.createInAppMessage()) { false }
                 mocks.configModelStore.model.consentRequired = true
 
-                // When
                 mocks.configModelStore.model.consentRequired = false
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentRequired.name, true, false), "tag")
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
             }
 
-            // Only the change that ends a wait refetches. An app that never requires consent, or
-            // one withdrawing it, gets no extra request out of setting the property.
             test("consent changes that do not end a wait do not fetch") {
-                // Given
                 readyToFetch(mocks.createInAppMessage()) { false }
 
-                // When - not required, so there was no wait to end
                 mocks.configModelStore.model.consentGiven = true
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, null, true), "tag")
-                // given already, so turning the requirement on starts no wait
                 mocks.configModelStore.model.consentRequired = true
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentRequired.name, null, true), "tag")
-                // a withdrawal starts a wait
                 mocks.configModelStore.model.consentGiven = false
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, true, false), "tag")
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
             }
 
-            // The release check from the plan. Withdraw while a message is ready, grant again in
-            // the same process, and the message still shows. Before the gate, the display went
-            // ahead, the client refused the HTML request, and after three refusals the message
-            // was removed and marked dismissed for the rest of the process.
             test("a message that becomes ready while consent is missing waits, then shows after the grant") {
-                // Given - fetched with consent, but not yet qualifying
                 val message = mocks.createInAppMessage()
                 var qualifies = false
                 readyToFetch(message) { qualifies }
@@ -1347,32 +1316,25 @@ class InAppMessagesManagerTests : FunSpec({
                 mocks.inAppMessagesManager.onSessionStarted()
                 awaitIO()
 
-                // When - consent is withdrawn, then the message's trigger fires
                 mocks.configModelStore.model.consentGiven = false
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, true, false), "tag")
                 qualifies = true
                 mocks.inAppMessagesManager.onTriggerChanged("view")
                 awaitIO()
 
-                // Then - held in the queue, untouched
                 coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
                 mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe listOf(message)
                 mocks.getDismissedMessages(mocks.inAppMessagesManager) shouldBe emptySet()
 
-                // When - consent is given again
                 mocks.configModelStore.model.consentGiven = true
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, false, true), "tag")
                 awaitIO()
 
-                // Then - shown once. The clock has not moved, so the refetch is inside
-                // fetchIAMMinInterval and it is the held message that shows, not a new copy.
                 coVerify(exactly = 1) { mocks.inAppDisplayer.displayMessage(message) }
                 coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
             }
 
-            // Same rule as unpausing. A held message is only shown if it still qualifies.
             test("a message held for consent is dropped at the grant when its triggers no longer hold") {
-                // Given
                 val message = mocks.createInAppMessage()
                 var qualifies = false
                 readyToFetch(message) { qualifies }
@@ -1387,13 +1349,11 @@ class InAppMessagesManagerTests : FunSpec({
                 awaitIO()
                 mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe listOf(message)
 
-                // When - the trigger stops holding before consent comes back
                 qualifies = false
                 mocks.configModelStore.model.consentGiven = true
                 mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, false, true), "tag")
                 awaitIO()
 
-                // Then
                 coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
                 mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe emptyList()
             }
@@ -1696,8 +1656,6 @@ class InAppMessagesManagerTests : FunSpec({
             every { mocks.userManager.onesignalId } returns "onesignal-id"
             every { mocks.applicationService.isInForeground } returns true
             every { mocks.pushSubscription.id } returns "subscription-id"
-            // Set on the real model. Stubbing these through the store swaps the model for a strict
-            // mock, which then throws on every other property the manager reads, consent included.
             mocks.configModelStore.model.appId = "test-app-id"
             mocks.configModelStore.model.fetchIAMMinInterval = 0L
             every { mocks.triggerModelStore.get(any()) } returns null
@@ -1757,8 +1715,6 @@ class InAppMessagesManagerTests : FunSpec({
             coEvery { mockBackend.listInAppMessages(any(), any(), any(), any()) } returns listOf(mocks.createInAppMessage())
 
             every { mocks.pushSubscription.id } returns "test-sub-id"
-            // Set on the real model. Stubbing these through the store swaps the model for a strict
-            // mock, which then throws on every other property the manager reads, consent included.
             mocks.configModelStore.model.appId = "test-app-id"
             mocks.configModelStore.model.fetchIAMMinInterval = 0L
             every { mocks.applicationService.isInForeground } returns true

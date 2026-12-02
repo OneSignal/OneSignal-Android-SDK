@@ -370,12 +370,7 @@ class SDKInitV2Tests : FunSpec({
         state.set(os.gate, InitState.SUCCESS)
 
         os.consentGiven shouldBe true
-        // "Not lost" means the value reached the config model. The operation queue, the params
-        // fetch and every other consent listener act on the model's change event.
         os.getService(ConfigModelStore::class.java).model.consentGiven shouldBe true
-        // SDK-5831 changed this deliberately. The setter used to force the queue, and this line
-        // asserted `true` as the proof it had run. A grant no longer forces. It only wakes the
-        // queue, which then goes out on the normal interval or on the hydrate's own force.
         forced.get(repo) shouldBe false
     }
 

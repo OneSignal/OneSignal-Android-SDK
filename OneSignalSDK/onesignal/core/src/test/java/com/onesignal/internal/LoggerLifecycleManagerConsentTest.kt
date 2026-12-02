@@ -41,24 +41,14 @@ import org.json.JSONObject
 import org.robolectric.annotation.Config
 import com.onesignal.core.internal.config.CONFIG_NAME_SPACE as configNameSpace
 
-/**
- * Covers SDK-5831. Remote logging, crash capture and ANR capture must not run while privacy consent is
- * required and not given, and must follow consent as it changes during the session.
- *
- * The hard part is the start. The pipeline comes up from cached config in initEssentials, before
- * init has copied this launch's consent values into the config model. So the manager is handed
- * those pending values directly, and reads the cache for anything the app has not set yet.
- */
 @RobolectricTest
 @Config(sdk = [Build.VERSION_CODES.O])
 class LoggerLifecycleManagerConsentTest : FunSpec({
-    // A consent change is applied off the caller's thread. This runs that hop inline.
     listener(IOMockHelper)
 
     lateinit var context: Context
     lateinit var featureManager: IFeatureManager
 
-    /** Seeds the config a previous session persisted, which is all there is to read before init loads the live one. */
     fun writeCachedConsent(
         required: Boolean? = null,
         given: Boolean? = null,
@@ -72,10 +62,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
             .commit()
     }
 
-    /**
-     * The manager with every collaborator mocked, so what it started and stopped is all there is
-     * to see. [required] and [given] stand in for the consent fields of OneSignalImp.
-     */
     class Pipeline(
         context: Context,
         featureManager: IFeatureManager,
@@ -107,16 +93,13 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
                 remoteTelemetryFactory = { _, _ -> mockk<ILogTelemetryRemote>(relaxed = true).also { telemetries += it } },
             )
 
-        /**
-         * The sender the manager hands to every telemetry it builds. Read from the field because
-         * it has to be reachable while the pipeline is held back, when no telemetry was built.
-         */
+        // Read by reflection because remoteTelemetryFactory does not run while
+        // consent blocks startup.
         val sender: ILogHttpSender
             get() =
                 LoggerLifecycleManager::class.java.getDeclaredField("httpSender").apply { isAccessible = true }.get(manager)
                     as ILogHttpSender
 
-        /** Sets a consent value the way the SDK does, on the model, which then notifies the manager. */
         fun setConsent(
             property: String,
             newValue: Boolean,
@@ -159,15 +142,11 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
     afterEach {
         ObservabilitySdkSupport.reset()
         context.getSharedPreferences(PreferenceStores.ONESIGNAL, Context.MODE_PRIVATE).edit().clear().commit()
-        // Logging holds the telemetry in a global; leaving one attached would leak into other specs.
+        // Logging stores telemetry in a global singleton, so clear it to avoid
+        // leaking into other specs.
         Logging.setLoggerTelemetry(null) { false }
     }
 
-    // ===== Cold start =====
-
-    // The case is an app update that adds `consentRequired = true` in code. The cache still says
-    // remote logging is on and knows nothing of a requirement. Reading only the cache would start
-    // the pipeline and could send a batch before updateConfig applies the new requirement.
     test("cold start starts nothing when this launch requires consent and it has not been given") {
         val pipeline = Pipeline(context, featureManager)
         pipeline.required = true
@@ -187,8 +166,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         pipeline.shouldBeStartedOnce()
     }
 
-    // Early in a launch the app may have set nothing, as when a wrapper SDK sets consent from its
-    // own runtime after native init. Then the only record is what the last session persisted.
     test("cold start falls back to the cached consent for values the app has not set yet") {
         writeCachedConsent(required = true, given = false)
         val blocked = Pipeline(context, featureManager)
@@ -201,7 +178,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         open.shouldBeStartedOnce()
     }
 
-    // The value set in this launch is the newer instruction, in both directions.
     test("cold start lets this launch's values override the cache") {
         writeCachedConsent(required = true, given = true)
         val withdrawnAtLaunch = Pipeline(context, featureManager)
@@ -223,8 +199,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
 
         pipeline.shouldBeStartedOnce()
     }
-
-    // ===== Consent changes during the session =====
 
     test("giving consent starts the pipeline that the start held back") {
         val pipeline = Pipeline(context, featureManager)
@@ -277,7 +251,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         verify(exactly = 1) { pipeline.telemetries.single().shutdown() }
     }
 
-    // After a withdrawal no log line may reach the telemetry, or it would sit in a batch.
     test("log lines stop reaching the telemetry after a withdrawal") {
         val pipeline = Pipeline(context, featureManager)
         pipeline.required = true
@@ -317,7 +290,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         verify(exactly = 0) { pipeline.telemetries.last().shutdown() }
     }
 
-    // Consent alone never turns remote logging on. The server's switch still has to say so.
     test("a consent change does not start a pipeline the remote config has turned off") {
         val pipeline = Pipeline(context, featureManager, cachedLoggingEnabled = false)
         pipeline.required = true
@@ -329,9 +301,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         pipeline.shouldBeStopped()
     }
 
-    // ===== Consent and remote config together =====
-
-    // A params fetch that was in flight when consent was withdrawn still lands as a HYDRATE.
     test("a HYDRATE that enables remote logging starts nothing while consent is missing") {
         val pipeline = Pipeline(context, featureManager, cachedLoggingEnabled = false)
         pipeline.required = true
@@ -352,7 +321,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         awaitIO()
 
         pipeline.shouldBeStartedOnce()
-        // WARN is what the HYDRATE asked for. At the default of ERROR this line would be filtered out.
         val emitted = CompletableDeferred<Unit>()
         coEvery { pipeline.telemetries.single().emit(any()) } answers {
             emitted.complete(Unit)
@@ -405,11 +373,6 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
         pipeline.shouldBeStopped()
     }
 
-    // ===== The sender the manager builds =====
-    // Start and stop keep batches from being made. The sender is the backstop for one that exists
-    // anyway, such as a batch in flight when consent is withdrawn.
-
-    /** Starts a manager, then applies [configure], and returns the sender it hands to its telemetry. */
     fun wiredSender(configure: (Pipeline) -> Unit): Pair<Pipeline, ILogHttpSender> {
         val pipeline = Pipeline(context, featureManager)
         pipeline.manager.initializeFromCachedConfig()
@@ -445,8 +408,5 @@ class LoggerLifecycleManagerConsentTest : FunSpec({
     }
 })
 
-/** Generous upper bound on a signal we expect; only a hang burns the full budget. */
 private const val TELEMETRY_TIMEOUT_MS = 5_000L
-
-/** Settle window for asserting the detached telemetry stays silent. */
 private const val TELEMETRY_QUIET_MS = 200L

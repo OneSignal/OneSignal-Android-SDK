@@ -33,12 +33,11 @@ internal class ConfigModelStoreListener(
     private val _subscriptionManager: ISubscriptionManager,
 ) : IStartableService, ISingletonModelStoreChangeHandler<ConfigModel> {
     /**
-     * Waits out the backoff between failed fetches. Test-only override, kept out of the constructor
-     * so the IoC's reflection-based resolver still finds only service parameters.
+     * Test-only override kept out of the constructor so the IoC resolver sees
+     * only service parameters.
      */
     internal var retryDelay: suspend (Long) -> Unit = { delay(it) }
 
-    /** Numbers each fetch, so a retry loop can tell when a later fetch has taken its place. */
     private val fetchGeneration = AtomicInteger()
 
     override fun start() {
@@ -50,8 +49,6 @@ internal class ConfigModelStoreListener(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        // The end of a wait for consent needs a fetch as much as a new appId does. The one at
-        // start was skipped, and without it a fresh install never hydrates in this process.
         if (args.property != ConfigModel::appId.name && !_configModelStore.model.consentWaitEnded(args)) {
             return
         }
@@ -165,11 +162,7 @@ internal class ConfigModelStoreListener(
         }
     }
 
-    /**
-     * Checked before every attempt, so the loop ends once consent goes missing during a backoff.
-     * It also ends once a later fetch has started. A withdrawal followed by a grant inside one
-     * backoff starts a fetch of its own, and the two must not retry side by side.
-     */
+    /** Stops superseded retries if consent is withdrawn and granted again during one backoff. */
     private fun isRetryOver(generation: Int): Boolean = _configModelStore.model.isAwaitingConsent || generation != fetchGeneration.get()
 
     companion object {

@@ -55,8 +55,7 @@ internal class OneSignalCrashUploaderWrapper(
     private suspend fun runUploadPass() {
         val platformProvider = createAndroidLoggerPlatformProvider(applicationService.appContext) { featureManager }
         val logger = AndroidLogger()
-        // The pass runs after init has applied this launch's consent, so the live model is the answer.
-        // A report the sender refuses stays on disk, and a later launch with consent uploads it.
+        // StartupService starts this pass after init applies consent to configModelStore.
         val httpSender =
             OneSignalLogHttpSender(logger, { configModelStore.model.isAwaitingConsent }) {
                 platformProvider.isExporterLoggingEnabled

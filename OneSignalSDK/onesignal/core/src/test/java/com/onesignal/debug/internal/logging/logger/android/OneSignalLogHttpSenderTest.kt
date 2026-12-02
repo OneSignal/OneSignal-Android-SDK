@@ -15,12 +15,6 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
 
-/**
- * Covers SDK-5831. The sender opens its own connection instead of going through HttpClient, so the
- * client's privacy consent check never sees a log batch, an observability event or a crash report.
- * The sender is the last thing between those and the network. These drive it against a loopback
- * socket, so "nothing was sent" is observed on the wire and not inferred from a status code.
- */
 class OneSignalLogHttpSenderTest : FunSpec({
     lateinit var server: ServerSocket
 
@@ -40,7 +34,6 @@ class OneSignalLogHttpSenderTest : FunSpec({
             body = byteArrayOf(1, 2, 3),
         )
 
-    /** Accepts one connection, answers 200, and returns the request line. */
     fun acceptOne(): String =
         server.accept().use { socket ->
             val input = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
@@ -62,7 +55,7 @@ class OneSignalLogHttpSenderTest : FunSpec({
             requestLine
         }
 
-    /** send() has already returned, so a connection it made would be waiting on the listener. */
+    // A connection opened during send() stays queued in the loopback listen backlog.
     fun assertNothingConnected() {
         server.soTimeout = NO_CONNECTION_WAIT_MS
         shouldThrow<SocketTimeoutException> { server.accept() }
@@ -88,8 +81,6 @@ class OneSignalLogHttpSenderTest : FunSpec({
         served.await() shouldStartWith "POST /sdk/log"
     }
 
-    // The reported scenario. Consent is given, the SDK is running, then the user withdraws it.
-    // Consent is read on every send, so the very next batch is refused without a relaunch.
     test("a withdrawal mid-session refuses the next send") {
         var consentMissing = false
         val sender = OneSignalLogHttpSender(mockk(relaxed = true), isConsentMissing = { consentMissing })
@@ -103,9 +94,6 @@ class OneSignalLogHttpSenderTest : FunSpec({
         assertNothingConnected()
     }
 
-    // The status code is all the shared KMP retry policy sees. One it read as transient would be
-    // retried with backoff, five times per batch, for as long as consent is missing. Driving the
-    // real remote telemetry pins that a refused batch is dropped after one try.
     test("a refused batch is dropped by the shared retry policy, not retried") {
         var consentChecks = 0
         val sender =
@@ -128,20 +116,12 @@ class OneSignalLogHttpSenderTest : FunSpec({
 
 private const val NO_CONNECTION_WAIT_MS = 300
 
-/**
- * The sender's status for a send it refused because privacy consent is missing. Asserted as the
- * literal, not the sender's own constant, so a silent renumbering does not pass.
- */
+/** Hardcoded separately from [OneSignalLogHttpSender] so a status renumbering breaks tests. */
 internal const val LOG_SEND_BLOCKED_BY_CONSENT = -2
 
-/** The sender's transport-failure status, meaning it tried the network and nothing answered. */
+/** Status returned by [OneSignalLogHttpSender] when a connection fails on the network. */
 internal const val LOG_SEND_ATTEMPTED = -1
 
-/**
- * Targets a loopback port nothing listens on. A send that gets past the consent check fails fast
- * with [LOG_SEND_ATTEMPTED], so specs that only care about the wiring can tell the two outcomes
- * apart without a server and without real traffic.
- */
 internal fun unreachableLogRequest(): LogHttpRequest {
     val freePort = ServerSocket(0).use { it.localPort }
     return LogHttpRequest(

@@ -372,7 +372,6 @@ internal class NotificationDisplayer(
     }
 
     private fun getBitmapFromURL(location: String): Bitmap? {
-        // A download is a request, so it waits for privacy consent. The notification shows without the image.
         if (_configModelStore.model.isAwaitingConsent) {
             Logging.debug("Notification background image not downloaded, privacy consent is required and not given")
             return null

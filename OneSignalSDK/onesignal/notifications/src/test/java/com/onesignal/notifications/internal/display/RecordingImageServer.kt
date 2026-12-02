@@ -8,15 +8,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 /**
- * A loopback HTTP server that records the request line of everything it is asked for and answers
- * 404. Notification images are downloaded with a bare `URL.openConnection()`, which has no seam to
- * mock, so the way to prove an image was or was not requested is to look at the wire.
+ * Loopback HTTP server for tests whose code downloads images with `URL.openConnection()`.
  *
- * The 404 is deliberate. The caller treats it as a failed download and builds the notification
- * without the image, so the tests need no real bitmap.
- *
- * A request is recorded before it is answered, and the download blocks until the answer arrives.
- * So once the call under test has returned, [requests] is complete and can be asserted without waiting.
+ * Answers 404 so callers skip bitmap decoding and still build the notification. Records each
+ * request before writing the response, so [requests] is complete once the download call returns.
  */
 internal class RecordingImageServer : Closeable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
@@ -30,7 +25,8 @@ internal class RecordingImageServer : Closeable {
                         val input = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                         val requestLine = input.readLine() ?: return@use
                         while (!input.readLine().isNullOrEmpty()) {
-                            // Skip the headers; a GET has no body to drain.
+                            // Drain request headers before replying so closing
+                            // the socket does not reset the client.
                         }
                         recorded += requestLine
                         socket.getOutputStream().apply {
@@ -44,7 +40,6 @@ internal class RecordingImageServer : Closeable {
             }
         }
 
-    /** The request lines received so far, in order, such as `GET /big.png HTTP/1.1`. */
     val requests: List<String>
         get() = recorded.toList()
 

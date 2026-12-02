@@ -40,7 +40,6 @@ internal class FirebaseAnalyticsTracker(
     private val _configModelStore: ConfigModelStore,
     private val _time: ITime,
 ) : IAnalyticsTracker {
-    // An event handed to Firebase is uploaded by Firebase, so recording also waits for privacy consent.
     private val isEnabled: Boolean
         get() {
             return _configModelStore.model.firebaseAnalytics && !_configModelStore.model.isAwaitingConsent

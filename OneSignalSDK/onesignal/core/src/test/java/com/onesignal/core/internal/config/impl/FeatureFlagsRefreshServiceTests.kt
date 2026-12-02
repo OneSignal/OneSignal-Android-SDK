@@ -197,12 +197,6 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         fetchCount() shouldBe 2
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // The poller fetches on focus and then every 8 minutes, through a GET the client
-    // used to let through without consent. It has to stay quiet while consent is missing and pick
-    // up again when consent arrives, without waiting for the next foreground.
-
-    /** The event the config store delivers when the app sets a consent property. */
     fun consentChange(
         model: ConfigModel,
         property: String,
@@ -245,9 +239,6 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         fetchCount() shouldBe 0
     }
 
-    // The loop checks consent itself, so a withdrawal that lands between two polls is honored by
-    // the very next one. Stopping must also forget the appId being polled. A loop that just
-    // breaks leaves the dedupe key set, and the restart on grant is then discarded as a duplicate.
     test("the poll loop stops when consent goes missing, and a grant starts it again") {
         val model =
             ConfigModel().apply {
@@ -259,7 +250,6 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         val backend = mockk<IFeatureFlagsBackendService>()
         var fetches = 0
         coEvery { backend.fetchRemoteFeatureFlags(any()) } answers {
-            // Consent is withdrawn while the first poll is in flight.
             if (++fetches == 1) model.consentGiven = false
             RemoteFeatureFlagsFetchOutcome.unavailable(reason = RemoteFeatureFlagsUnavailableReason.NON_SUCCESS_HTTP)
         }
@@ -279,8 +269,6 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         fetches shouldBe 2
     }
 
-    // A withdrawal is acted on when it happens, not at the next poll up to 8 minutes later, so a
-    // grant that follows soon after finds no loop in the way and fetches right away.
     test("a withdrawal stops polling at once, and a grant starts it again") {
         val model =
             ConfigModel().apply {
@@ -290,7 +278,8 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
             }
         val store = mockConfigStore(model)
         val (backend, fetchCount) = mockBackend()
-        // start: [true, false] + withdrawal check: [true] + grant check: [true] + new loop: [true, false].
+        // start: [true, false], withdrawal check: [true],
+        // grant check: [true], new loop: [true, false].
         val app = foregroundedAppService(true, false, true, true, true, false)
 
         val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
@@ -332,8 +321,6 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         fetchCount() shouldBe 1
     }
 
-    // Polling is a foreground activity. Consent arriving in the background must not start it:
-    // the next focus does.
     test("a grant while backgrounded does not start polling") {
         val model =
             ConfigModel().apply {

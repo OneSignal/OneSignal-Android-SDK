@@ -44,12 +44,11 @@ private fun createReporter(
 
 /**
  * Owns the observability pipeline (remote logging, crash capture, ANR detection) and reacts to
- * config changes. Nothing in it runs while privacy consent is required and not given.
+ * config changes.
  *
- * [consentRequired] and [consentGiven] return the privacy consent in force, or null while the SDK
- * has no answer of its own, which leaves the cached config to decide. They are read under this
- * class's lock and on sender threads, so they must not take a lock of their own. The parameters
- * after them are test seams.
+ * [consentRequired] and [consentGiven] must return null until the SDK sets a value so cached
+ * config can stand in. We call them under [lock] and from sender threads, so they must not
+ * acquire a lock.
  */
 @Suppress("TooManyFunctions", "LongParameterList")
 internal class LoggerLifecycleManager(
@@ -96,11 +95,6 @@ internal class LoggerLifecycleManager(
     private var remoteTelemetry: ILogTelemetryRemote? = null
     private var eventRecorder: IObservabilityEventRecorder? = null
     private var currentConfig: ObservabilityConfig? = null
-
-    /**
-     * What remote config last asked for, from the cache or a HYDRATE. Kept apart from
-     * [currentConfig] because consent can hold it back, and it is what a later grant starts.
-     */
     private var requestedConfig: ObservabilityConfig? = null
 
     /** Level the live sink is actually filtering at, which is not always [currentConfig]'s level. */
@@ -175,16 +169,11 @@ internal class LoggerLifecycleManager(
         }
     }
 
-    /**
-     * Remote config arrives as full replacements (HYDRATE). The only property updates that matter
-     * are the two consent ones, where a withdrawal stops the pipeline and a grant starts it.
-     */
     @Suppress("TooGenericExceptionCaught")
     override fun onModelUpdated(args: ModelChangedArgs, tag: String) {
         if (!args.isConsentChange || !ObservabilitySdkSupport.isSupported) return
-        // Applied off the caller's thread, because an app can set consent on main and stopping the
-        // telemetry can wait on a send in flight. Consent is read when this runs, so the last
-        // change wins whatever order two of these land in.
+        // Apps can set consent on the main thread, and stopping telemetry can
+        // wait on an in-flight send.
         suspendifyOnIO {
             try {
                 synchronized(lock) { applyRequestedConfig() }
@@ -194,18 +183,11 @@ internal class LoggerLifecycleManager(
         }
     }
 
-    /**
-     * The pipeline starts from cached config before init has loaded the live one, so each value
-     * the SDK cannot answer yet falls back to what the last session stored.
-     */
     private fun isConsentMissing(): Boolean =
         (consentRequired() ?: idResolver.resolveConsentRequired()) == true &&
             (consentGiven() ?: idResolver.resolveConsentGiven()) != true
 
-    /**
-     * Call while holding [lock]. Applies [requestedConfig], or everything off while privacy
-     * consent is missing. Crash and ANR capture only write to disk, but they stop too.
-     */
+    // Caller must hold [lock].
     private fun applyRequestedConfig() {
         val requested = requestedConfig ?: return
         val consentMissing = isConsentMissing()

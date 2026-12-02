@@ -1027,10 +1027,6 @@ class LoggerIdResolverTest : FunSpec({
         result shouldBe "InstallId-NotFound"
     }
 
-    // ===== Privacy consent Tests (SDK-5831) =====
-    // The logger starts before init has loaded the live config, so for a consent value
-    // the app has not set yet in this launch, the last session's stored one has to stand in.
-
     test("resolveConsentRequired and resolveConsentGiven return the cached values") {
         writeAndVerifyConfigData(
             JSONArray().put(
@@ -1045,8 +1041,6 @@ class LoggerIdResolverTest : FunSpec({
         resolver.resolveConsentGiven() shouldBe false
     }
 
-    // Null, not false: "never stored" must not read as an answer, or it would override nothing
-    // the way a real `false` has to.
     test("resolveConsentRequired and resolveConsentGiven return null for values the cache never stored") {
         writeAndVerifyConfigData(JSONArray().put(JSONObject().put(ConfigModel::appId.name, "test-app-id")))
 

@@ -10,9 +10,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Android [ILogHttpSender] backed by [HttpURLConnection]. It does not go through HttpClient, so it
- * applies the privacy consent rule itself and sends nothing while [isConsentMissing]. Request and
- * response diagnostics go through [logger] only when [isDiagnosticsEnabled], so production stays quiet.
+ * Android [ILogHttpSender] backed by [HttpURLConnection]. Requests bypass HttpClient, so this
+ * sender checks [isConsentMissing] itself. Request and response diagnostics go through [logger]
+ * only when [isDiagnosticsEnabled], so production stays quiet.
  */
 internal class OneSignalLogHttpSender(
     private val logger: ILogger,
@@ -26,8 +26,8 @@ internal class OneSignalLogHttpSender(
         private const val HTTP_OK_MAX = 299
         private const val MAX_LOGGED_BODY_CHARS = 500
 
-        // Not an HTTP status. The shared retry policy reads it as permanent, so a refused batch is
-        // dropped after one try, and the crash uploader keeps the report on disk for a later launch.
+        // The shared KMP retry policy treats -2 as permanent so it drops a refused log batch after
+        // one try, and the KMP crash uploader leaves the report file on disk for a later launch.
         private const val CONSENT_MISSING_STATUS_CODE = -2
     }
 
@@ -75,7 +75,6 @@ internal class OneSignalLogHttpSender(
             }
         }
 
-    /** No connection is opened. Like every other outcome here, it is only logged with diagnostics on. */
     private fun refusedForConsent(request: LogHttpRequest): LogHttpResponse {
         if (isDiagnosticsEnabled()) {
             logger.debug("OneSignalLogHttpSender: POST ${request.url} not sent, privacy consent is required and not given")

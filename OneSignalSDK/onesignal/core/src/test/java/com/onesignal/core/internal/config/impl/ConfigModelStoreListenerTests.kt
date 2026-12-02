@@ -142,12 +142,6 @@ class ConfigModelStoreListenerTests : FunSpec({
         store.model.sdkRemoteFeatureFlagMetadata shouldBe """{"sdk_background_threading":{"x":1}}"""
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // The params GET is the first request of every launch, and it used to go out before
-    // consent because the client exempted GETs. The listener must not ask while consent is missing,
-    // and since nothing else re-drives it, it has to ask once consent arrives. Without that fetch a
-    // fresh install never hydrates in that process, so it gets no user and no push token.
-
     test("no params are fetched at start while consent is required and not given") {
         val harness = ConsentHarness { it.consentRequired = true }
 
@@ -169,7 +163,6 @@ class ConfigModelStoreListenerTests : FunSpec({
 
         harness.fetches shouldBe 1
         harness.store.model.isInitializedWithRemote shouldBe true
-        // The hydrate keeps the consent the app set, since the backend sends neither value.
         harness.store.model.consentRequired shouldBe true
         harness.store.model.consentGiven shouldBe true
     }
@@ -187,21 +180,16 @@ class ConfigModelStoreListenerTests : FunSpec({
         harness.store.model.isInitializedWithRemote shouldBe true
     }
 
-    // The fetch on a consent change is only for the change that ends the wait. An app that never
-    // requires consent, or one that is withdrawing it, must not pay for an extra params request.
     test("consent changes that do not end a wait fetch nothing more") {
         val harness = ConsentHarness()
         harness.listener.start()
         awaitIO()
         harness.fetches shouldBe 1
 
-        // Not required, so there was no wait to end.
         harness.store.model.consentGiven = true
         awaitIO()
-        // Given already, so turning the requirement on starts no wait either.
         harness.store.model.consentRequired = true
         awaitIO()
-        // A withdrawal starts a wait.
         harness.store.model.consentGiven = false
         awaitIO()
 
@@ -226,8 +214,6 @@ class ConfigModelStoreListenerTests : FunSpec({
         harness.fetches shouldBe 2
     }
 
-    // A failed fetch retries every 30 to 90 seconds with no end. Left alone, the loop would keep
-    // asking after a withdrawal and be refused by the client each time.
     test("the retry loop stops when consent goes missing during the backoff") {
         val harness = ConsentHarness {
             it.consentRequired = true
@@ -243,9 +229,6 @@ class ConfigModelStoreListenerTests : FunSpec({
         harness.store.model.isInitializedWithRemote shouldBe false
     }
 
-    // The loop above only notices consent after its backoff. If the user withdraws and grants again
-    // inside one backoff, the grant starts a fetch of its own, and the old loop must stand down
-    // instead of carrying on beside it. Each such cycle would otherwise add one more retry loop.
     test("a grant during the backoff replaces the waiting retry loop instead of adding a second one") {
         val harness = ConsentHarness {
             it.consentRequired = true
@@ -260,16 +243,11 @@ class ConfigModelStoreListenerTests : FunSpec({
         harness.listener.start()
         awaitIO()
 
-        // One failed request, then the grant's own. A loop left running beside it would make a third.
         harness.fetches shouldBe 2
         harness.store.model.isInitializedWithRemote shouldBe true
     }
 })
 
-/**
- * A listener over a real store, so consent set on the model reaches it the way it does in the SDK:
- * through the model's own change notification, not a hand-built event.
- */
 private class ConsentHarness(
     configure: (ConfigModel) -> Unit = {},
 ) {
@@ -279,14 +257,11 @@ private class ConsentHarness(
             configure(it.model)
         }
 
-    /** Requests that reached the backend. */
     var fetches = 0
-
-    /** How many of the next requests fail the way a refused or dropped connection does. */
     var failures = 0
 
-    // A real ParamsObject, not a relaxed mock. A relaxed mock answers `false` for the consent
-    // override the backend never sends, which would overwrite the requirement under test.
+    // Use a real ParamsObject because a relaxed mock returns false for
+    // requiresUserPrivacyConsent and overwrites consentRequired.
     private val paramsBackend =
         mockk<IParamsBackendService>().also {
             coEvery { it.fetchParams(any(), any()) } answers {

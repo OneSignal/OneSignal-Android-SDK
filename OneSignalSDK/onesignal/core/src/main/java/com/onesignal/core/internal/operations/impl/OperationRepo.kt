@@ -344,12 +344,8 @@ internal class OperationRepo(
         }
     }
 
-    /**
-     * Wakes the loop when privacy consent is given or no longer required, so the operations
-     * [getNextOps] held back are looked at again. A wake is not a force. Retry backoffs stand and
-     * the batching wait applies, as it does for the saved operations of a cold start. Listening on
-     * the model covers every way the app can set consent.
-     */
+    // Use wake(false), not forceExecuteOperations(), so retry backoffs and
+    // batching waits still hold.
     private val consentChangeHandler =
         object : ISingletonModelStoreChangeHandler<ConfigModel> {
             override fun onModelReplaced(
@@ -638,9 +634,6 @@ internal class OperationRepo(
         // "initialized" while `useIdentityVerification` is still UNKNOWN. Gating on UNKNOWN
         // directly is correct because the IV-aware backend ships alongside this SDK — every
         // successful HYDRATE will populate the field with REQUIRED or NOT_REQUIRED.
-        //
-        // The same return covers privacy consent. Nothing is sent while consent is required and not
-        // given, the queue is kept as it is, and [consentChangeHandler] wakes the loop when that ends.
         val config = _configModelStore.model
         if (config.useIdentityVerification == JwtRequirement.UNKNOWN || config.isAwaitingConsent) {
             return null

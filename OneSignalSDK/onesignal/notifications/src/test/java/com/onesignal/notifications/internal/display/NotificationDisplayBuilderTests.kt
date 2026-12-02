@@ -102,13 +102,6 @@ class NotificationDisplayBuilderTests : FunSpec({
         buildNotificationPriority(9) shouldNotBe NotificationCompat.PRIORITY_HIGH
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // A notification's large icon and big picture are downloaded when it is built. With
-    // dashboard images that is a request to OneSignal's own image host, and any download tells a
-    // server that this device received this notification. While consent is required and not given
-    // the notification is still built, without the images.
-
-    /** Builds a notification whose large icon and big picture both point at [server]. */
     fun buildWithRemoteImages(
         server: RecordingImageServer,
         configure: (ConfigModel) -> Unit,
@@ -131,7 +124,6 @@ class NotificationDisplayBuilderTests : FunSpec({
         return builder.getBaseOneSignalNotificationBuilder(NotificationGenerationJob(payload, MockHelper.time(1111)))
     }
 
-    // The control. With nothing in the way, both images are requested.
     test("the large icon and the big picture are downloaded when consent is not required") {
         RecordingImageServer().use { server ->
             buildWithRemoteImages(server) {}
@@ -145,7 +137,6 @@ class NotificationDisplayBuilderTests : FunSpec({
             val result = buildWithRemoteImages(server) { it.consentRequired = true }
 
             server.requests shouldBe emptyList()
-            // Still a complete notification, since text, channel and priority are all local.
             val notification = result.compatBuilder!!.build()
             notification.extras.getCharSequence(NotificationCompat.EXTRA_TEXT).toString() shouldBe "test"
             result.channelId shouldBe "test_channel"

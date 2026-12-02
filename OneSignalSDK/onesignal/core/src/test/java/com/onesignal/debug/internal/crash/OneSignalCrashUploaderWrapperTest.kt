@@ -203,10 +203,6 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         runBlocking { withTimeout(ENABLED_SHUTDOWN_TIMEOUT_MS) { shutdown.await() } }
     }
 
-    // Privacy consent (SDK-5831). The uploader posts stored crash reports through a sender of its own, which
-    // HttpClient's consent check never sees, so the wrapper has to hand that sender the consent
-    // rule. A report it cannot send is not lost. The shared uploader deletes only on success, so
-    // the file waits on disk and goes out on a later launch once consent is given.
     test("the upload pass sends nothing while privacy consent is missing") {
         val configModelStore = MockHelper.configModelStore { it.consentRequired = true }
         val built = CompletableDeferred<ILogHttpSender>()

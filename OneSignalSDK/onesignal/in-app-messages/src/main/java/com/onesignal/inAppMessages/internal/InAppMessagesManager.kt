@@ -279,9 +279,6 @@ internal class InAppMessagesManager(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        // Privacy consent was given or is no longer required. Nothing was fetched or shown while
-        // it was missing, so show what is parked in the display queue and fetch, without waiting
-        // for the next session.
         if (_configModelStore.model.consentWaitEnded(args)) {
             suspendifyOnDefault {
                 resumeDisplayQueue()
@@ -346,8 +343,8 @@ internal class InAppMessagesManager(
 
     // called when a new push subscription is added, or the app id is updated, or a new session starts
     private suspend fun fetchMessages(rywData: RywData) {
-        // Nothing is fetched while privacy consent is required and not given. Checked before
-        // lastTimeFetchedIAMs is stamped, so the skip does not delay the fetch that follows the grant.
+        // Check before stamping lastTimeFetchedIAMs so a skipped fetch does
+        // not throttle the post-grant fetch.
         if (_configModelStore.model.isAwaitingConsent) {
             return
         }
@@ -577,8 +574,8 @@ internal class InAppMessagesManager(
             Logging.debug("InAppMessagesManager.attemptToShowInAppMessage: $messageDisplayQueue")
             // If there are IAMs in the queue and nothing showing, show first in the queue
             if (_configModelStore.model.isAwaitingConsent) {
-                // Showing a message downloads its content. Left in the queue, it shows once consent
-                // is given; dequeued, the refused download would end with it marked as dismissed.
+                // Keep the message queued. Dequeuing it triggers a refused HTML
+                // download that marks it dismissed.
                 Logging.debug(
                     "InAppMessagesManager.attemptToShowInAppMessage: Privacy consent is required and not given, in app messages will not be shown!",
                 )

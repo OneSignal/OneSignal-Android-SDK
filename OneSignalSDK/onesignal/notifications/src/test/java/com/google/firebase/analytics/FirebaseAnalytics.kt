@@ -5,10 +5,9 @@ import android.os.Bundle
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Stand-in for the real Firebase Analytics class, which this module does not depend on.
- * FirebaseAnalyticsTracker finds the class by this exact name through reflection and calls
- * `getInstance(Context)` and `logEvent(String, Bundle)` on it, so a test can only observe what the
- * tracker records by putting a class with that name and those two methods on the test classpath.
+ * Test double for Firebase Analytics, which this module does not depend on.
+ * FirebaseAnalyticsTracker looks up this exact class name by reflection and invokes
+ * `getInstance(Context)` and `logEvent(String, Bundle)`.
  */
 class FirebaseAnalytics private constructor() {
     fun logEvent(
@@ -24,10 +23,8 @@ class FirebaseAnalytics private constructor() {
     )
 
     companion object {
-        /** Every event logged since the last [reset], in order. */
         val events = CopyOnWriteArrayList<RecordedEvent>()
 
-        /** How many times the tracker asked for the Firebase instance since the last [reset]. */
         @Volatile
         var instanceRequests = 0
             private set

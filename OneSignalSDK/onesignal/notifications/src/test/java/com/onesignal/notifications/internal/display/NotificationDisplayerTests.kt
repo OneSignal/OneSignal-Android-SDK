@@ -49,7 +49,6 @@ class NotificationDisplayerTests : FunSpec({
         )
     }
 
-    // extender stays last, so a test can pass it as a trailing lambda.
     suspend fun display(
         isRestoring: Boolean,
         backgroundImageUrl: String? = null,
@@ -141,12 +140,6 @@ class NotificationDisplayerTests : FunSpec({
         job.orgSound shouldNotBe extenderSound
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // The background image is the third image a notification can download, and the only
-    // one the displayer fetches itself. It follows the same rule as the two in the builder, with
-    // no download while consent is required and not given, and the notification posted regardless.
-
-    // The control. With nothing in the way, the background image is requested.
     test("the background image is downloaded when consent is not required") {
         RecordingImageServer().use { server ->
             display(isRestoring = false, backgroundImageUrl = server.url("bg.png"), extender = null)

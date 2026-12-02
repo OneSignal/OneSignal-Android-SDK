@@ -175,12 +175,6 @@ class OneSignalImpParityTests : FunSpec({
         }
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // The two implementations hold the app's consent in their own fields until init copies it into
-    // the config model, and each has its own setters. What follows a consent change is driven by
-    // the model, so the two must agree on when the model has the value and on what the setter does.
-
-    /** Whether something forced the operation queue since [arm] last cleared the mark. */
     fun IOneSignal.queueWasForced(arm: Boolean = false): Boolean {
         val repo = (this as IServiceProvider).getService(IOperationRepo::class.java) as OperationRepo
         val forced = OperationRepo::class.java.getDeclaredField("forcedDuringExecute").apply { isAccessible = true }
@@ -190,11 +184,10 @@ class OneSignalImpParityTests : FunSpec({
         }
     }
 
-    // The setter used to call forceExecuteOperations, which ended every retry backoff and flushed
-    // on whatever config was cached. A grant now only wakes the queue. Consent is required here
-    // so that nothing was fetched at init and no hydrate is on its way to force the queue itself.
     test("giving consent through the property does not force the operation queue") {
         parity { os, context ->
+            // Require consent so init skips the params fetch and no HYDRATE
+            // races to force the queue.
             os.consentRequired = true
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
@@ -208,7 +201,6 @@ class OneSignalImpParityTests : FunSpec({
         }
     }
 
-    // The suspend setter is its own code path on the legacy implementation.
     test("giving consent through the suspend setter does not force the operation queue") {
         parity { os, context ->
             os.consentRequired = true
@@ -224,12 +216,6 @@ class OneSignalImpParityTests : FunSpec({
         }
     }
 
-    // The log sender opens its own connection, so HttpClient's consent check never sees it and
-    // each implementation has to hand it the consent the app set. That consent lives in the
-    // pre-init fields until init copies them into the config model, and in the model from then
-    // on. Both have to reach the sender, on both implementations.
-
-    /** Sends through the implementation's own log sender, which exists once init has built the logger. */
     fun IOneSignal.logSendStatus(): Int {
         val manager = javaClass.getDeclaredField("observabilityManager").apply { isAccessible = true }.get(this)
         val sender =
@@ -255,12 +241,11 @@ class OneSignalImpParityTests : FunSpec({
         }
     }
 
-    // An init with no app ID stops after the logger is up and before settings are copied into the
-    // model, and it stays there. That makes it the deterministic way to hold the SDK in a state
-    // every launch passes through briefly, where the pre-init fields are the only record.
     test("the log sender follows privacy consent set before init has copied it into the model") {
         parity { os, context ->
             os.consentRequired = true
+            // Passing null appId stops init after building the logger and
+            // before copying consent to the model.
             runBlocking { os.initWithContextSuspend(IsolatedPrefsContext(context), null) } shouldBe false
 
             val beforeConsent = os.logSendStatus()

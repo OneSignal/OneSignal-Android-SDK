@@ -1652,14 +1652,6 @@ class OperationRepoTests : FunSpec({
         verify(exactly = 1) { mocks.operationModelStore.remove(opId) }
     }
 
-    //
-    // ---- Privacy consent (SDK-5831) ----
-    //
-    // While consent is required and not given, no operation may be handed to an executor. Before
-    // this the queue ran anyway. Every request was refused by the client as a status 0, which the
-    // executors read as a network failure, so the op was retried on a backoff for as long as
-    // consent was missing. Parking in getNextOps keeps the queue intact and makes no attempt.
-
     test("nothing executes while consent is required and not given") {
         val mocks = Mocks()
         mocks.configModelStore.model.consentRequired = true
@@ -1669,28 +1661,23 @@ class OperationRepoTests : FunSpec({
         delay(200)
 
         coVerify(exactly = 0) { mocks.executor.execute(any()) }
-        // The call made before consent is kept, in memory and on disk, for when consent arrives.
         mocks.operationRepo.queue.size shouldBe 1
         verify(exactly = 1) { mocks.operationModelStore.add(any()) }
         verify(exactly = 0) { mocks.operationModelStore.remove(any()) }
     }
 
-    // Parking must cost nothing. The loop waits to be woken instead of polling for consent.
     test("the loop waits instead of spinning while consent is missing") {
         val mocks = Mocks()
         mocks.configModelStore.model.consentRequired = true
 
         mocks.operationRepo.start()
         mocks.operationRepo.enqueue(mockOperation())
-        // Keep this real wait. It is the reliable way to show the loop is idle, as in
-        // "ensure processQueueForever suspends when queue is empty".
+        // Real delay proves the loop stays suspended instead of spinning.
         delay(500)
 
         verify(exactly = 1) { mocks.operationRepo.getNextOps(withArg { Any() }) }
     }
 
-    // Foregrounding, coming back online and updateUserJwt all force the queue. None of them may
-    // get an operation past a missing consent.
     test("a force sends nothing while consent is missing") {
         val mocks = Mocks()
         mocks.configModelStore.model.consentRequired = true
@@ -1705,8 +1692,6 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.queue.size shouldBe 1
     }
 
-    // A withdrawal mid-session, the scenario in the report. The queue was running, and the next
-    // operation after `consentGiven = false` stays put.
     test("a consent withdrawal parks the operations enqueued after it") {
         val mocks = Mocks()
         mocks.configModelStore.model.consentRequired = true
@@ -1723,9 +1708,6 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.queue.size shouldBe 1
     }
 
-    // With a cached config, a grant behaves like a cold start. The parked queue goes out after the
-    // normal batching wait and nothing forces it. The wake comes from the consent property itself,
-    // so every way of setting it is covered, on both SDK implementations.
     test("giving consent sends the parked queue without a force") {
         val mocks = Mocks(realConfigModelStore { it.consentRequired = true })
         val operation = mockOperation()
@@ -1754,8 +1736,6 @@ class OperationRepoTests : FunSpec({
         coVerify(timeout = 1_000, exactly = 1) { mocks.executor.execute(any()) }
     }
 
-    // "No force flush after consent": a grant used to call forceExecuteOperations, which ends
-    // every retry backoff and skips the batching wait. A grant now only wakes the loop.
     test("giving consent does not end a retry backoff") {
         val mocks = Mocks(realConfigModelStore { it.consentRequired = true })
         val opRepo = mocks.operationRepo
@@ -1770,9 +1750,6 @@ class OperationRepoTests : FunSpec({
         coVerify(exactly = 0) { mocks.executor.execute(any()) }
     }
 
-    // A fresh install has no cached config, so consent alone releases nothing. The queue still
-    // waits to learn whether identity verification is required. The grant triggers the params
-    // fetch, and the hydrate that follows is what lets the queue go.
     test("on a fresh install the queue waits for the hydrate after consent") {
         val mocks =
             Mocks(
@@ -1791,15 +1768,12 @@ class OperationRepoTests : FunSpec({
         delay(200)
         coVerify(exactly = 0) { mocks.executor.execute(any()) }
 
-        // What ConfigModelStoreListener's HYDRATE does, by way of IdentityVerificationService.
         mocks.configModelStore.model.useIdentityVerification = JwtRequirement.NOT_REQUIRED
         mocks.operationRepo.onJwtConfigHydrated(ivRequired = false)
 
         coVerify(timeout = 1_000, exactly = 1) { mocks.executor.execute(any()) }
     }
 
-    // The hydrate's force must not open the queue on its own. If a params fetch was in flight when
-    // consent was withdrawn, its result still lands, and the queue has to stay parked through it.
     test("a hydrate that lands while consent is missing releases nothing") {
         val mocks = Mocks()
         mocks.configModelStore.model.consentRequired = true
@@ -1864,8 +1838,8 @@ class OperationRepoTests : FunSpec({
 }
 
 /**
- * A real store with the same short waits as [MockHelper.configModelStore]. The mocked store never
- * delivers change events, and the consent release is driven by exactly those.
+ * Uses a real [ConfigModelStore] because [MockHelper.configModelStore] does not
+ * fire change events.
  */
 private fun realConfigModelStore(configure: (com.onesignal.core.internal.config.ConfigModel) -> Unit): ConfigModelStore =
     ConfigModelStore(MockPreferencesService()).also {

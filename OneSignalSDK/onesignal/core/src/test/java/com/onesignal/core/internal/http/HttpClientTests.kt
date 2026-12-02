@@ -378,20 +378,12 @@ class HttpClientTests : FunSpec({
         mocks.factory.connections.last().getRequestProperty(HTTP_FID_ENV_HEADER_KEY) shouldBe null
     }
 
-    // ===== Privacy consent (SDK-5831) =====
-    // While consent is required and not given the SDK must make no request at all.
-    // GET used to be exempt (a 2018 shortcut so params could download before consent), which let
-    // the params, feature flag, in-app message and user fetches through. The client is the last
-    // check before the network, so "refused" is asserted as "no connection was opened".
-
     test("no method opens a connection while consent is required and not given") {
-        // Given
         val mocks = Mocks()
         mocks.response.status = 200
         mocks.response.responseBody = "{}"
         mocks.mockConfigModel.model.consentRequired = true
 
-        // When
         val responses =
             listOf(
                 mocks.httpClient.get("URL"),
@@ -401,49 +393,39 @@ class HttpClientTests : FunSpec({
                 mocks.httpClient.put("URL", JSONObject()),
             )
 
-        // Then
         mocks.factory.connections.size shouldBe 0
-        // Callers key their retry and backoff rules on this exact shape, so it stays what it was for the methods already refused.
         responses.map { it.statusCode } shouldBe listOf(0, 0, 0, 0, 0)
         responses.map { it.payload } shouldBe listOf(null, null, null, null, null)
         responses.map { it.throwable } shouldBe listOf(null, null, null, null, null)
     }
 
-    // The reported scenario. Consent was given, the SDK is running, then the user withdraws it.
     test("a GET is refused after consent is withdrawn and allowed again once it is given back") {
-        // Given
         val mocks = Mocks()
         mocks.response.status = 200
         mocks.response.responseBody = "{}"
         mocks.mockConfigModel.model.consentRequired = true
         mocks.mockConfigModel.model.consentGiven = true
 
-        // When
         val whileGiven = mocks.httpClient.get("URL")
         mocks.mockConfigModel.model.consentGiven = false
         val afterWithdrawal = mocks.httpClient.get("URL")
         mocks.mockConfigModel.model.consentGiven = true
         val afterGrant = mocks.httpClient.get("URL")
 
-        // Then
         listOf(whileGiven.statusCode, afterWithdrawal.statusCode, afterGrant.statusCode) shouldBe listOf(200, 0, 200)
         mocks.factory.connections.size shouldBe 2
     }
 
-    // Apps that never opt into the consent requirement must see no change, whatever consentGiven holds.
     test("requests go out when consent is not required") {
-        // Given
         val mocks = Mocks()
         mocks.response.status = 200
         mocks.response.responseBody = "{}"
         mocks.mockConfigModel.model.consentGiven = false
 
-        // When
         val notRequiredUnset = mocks.httpClient.get("URL")
         mocks.mockConfigModel.model.consentRequired = false
         val notRequired = mocks.httpClient.post("URL", JSONObject())
 
-        // Then
         listOf(notRequiredUnset.statusCode, notRequired.statusCode) shouldBe listOf(200, 200)
         mocks.factory.connections.size shouldBe 2
     }

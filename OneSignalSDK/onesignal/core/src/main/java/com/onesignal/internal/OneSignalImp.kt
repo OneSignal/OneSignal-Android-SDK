@@ -105,8 +105,6 @@ internal class OneSignalImp : IOneSignal,
         set(value) {
             _consentGiven = value
             if (isInitialized) {
-                // No force here. The queue, the params fetch and the other consent listeners react
-                // to this property on the model, and the queue goes out as it does at cold start.
                 configModel.consentGiven = value
             }
         }
@@ -198,7 +196,7 @@ internal class OneSignalImp : IOneSignal,
     // get the current config model, if there is one
     private val configModel: ConfigModel by lazy { services.getService<ConfigModelStore>().model }
 
-    // Volatile because the logger's consent check reads these two from its own threads.
+    // Read from logger threads without holding initLock.
     @Volatile
     private var _consentRequired: Boolean? = null
 
@@ -263,8 +261,6 @@ internal class OneSignalImp : IOneSignal,
             LoggerLifecycleManager(
                 context = context,
                 featureManagerProvider = featureManagerProvider,
-                // The logger starts before updateConfig, so until init is done this launch's
-                // consent is still in the fields. After that the model holds it, as for the setters.
                 consentRequired = { if (isInitialized) configModel.consentRequired else _consentRequired },
                 consentGiven = { if (isInitialized) configModel.consentGiven else _consentGiven },
             ).also { it.initializeFromCachedConfig() }

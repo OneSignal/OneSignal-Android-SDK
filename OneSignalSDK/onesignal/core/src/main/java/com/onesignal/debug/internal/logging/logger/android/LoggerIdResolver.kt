@@ -217,10 +217,8 @@ internal class LoggerIdResolver(
             if (remoteLoggingParams.has("logLevel")) remoteLoggingParams.getString("logLevel") else null
         )
 
-    /** The cached `consentRequired`; null when it was never stored or cannot be read. */
     fun resolveConsentRequired(): Boolean? = readConfigBoolean(ConfigModel::consentRequired.name)
 
-    /** The cached `consentGiven`; null when it was never stored or cannot be read. */
     fun resolveConsentGiven(): Boolean? = readConfigBoolean(ConfigModel::consentGiven.name)
 
     @Suppress("TooGenericExceptionCaught", "SwallowedException")
