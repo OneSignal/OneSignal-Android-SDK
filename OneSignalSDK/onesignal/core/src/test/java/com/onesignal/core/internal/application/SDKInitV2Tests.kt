@@ -353,6 +353,7 @@ class SDKInitV2Tests : FunSpec({
     test("a consent change made after init applied the stored values is not lost") {
         val context = IsolatedPrefsContext(getApplicationContext())
         val os = OneSignalImpV2()
+        os.consentRequired = true
         os.consentGiven = false
         os.initWithContext(context, "appId")
         waitForInitialization(os)
