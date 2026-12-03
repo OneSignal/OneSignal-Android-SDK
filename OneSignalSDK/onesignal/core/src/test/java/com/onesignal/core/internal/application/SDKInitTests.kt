@@ -643,6 +643,32 @@ class SDKInitTests : FunSpec({
         model.isAwaitingConsent shouldBe true
     }
 
+    // updateConfig reads each stored value and then writes it to the model, under configLock. The
+    // suspend setters used to write both without the lock, so a withdrawal that landed between
+    // that read and that write was overwritten with the value updateConfig had already read.
+    test("a suspend consent setter waits for the lock that guards the copy into the config model") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.consentRequired = true
+        os.consentGiven = true
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+        val configLock = OneSignalImp::class.java.getDeclaredField("configLock").apply { isAccessible = true }.get(os)
+        val setter = Thread { runBlocking { os.setConsentGiven(false) } }.apply { isDaemon = true }
+
+        synchronized(configLock) {
+            setter.start()
+            setter.join(300)
+            // Still inside the guarded section, where updateConfig would be mid-copy.
+            model.consentGiven shouldBe true
+        }
+        setter.join(2_000)
+
+        setter.isAlive shouldBe false
+        model.consentGiven shouldBe false
+    }
+
     test("initWithContextSuspend returns once init is SUCCESS even when the IO dispatcher is saturated") {
         // Observing a terminal SUCCESS must not require an IO worker.
         val context = getApplicationContext<Context>()

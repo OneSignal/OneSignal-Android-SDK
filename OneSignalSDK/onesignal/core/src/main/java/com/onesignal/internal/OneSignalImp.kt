@@ -758,8 +758,7 @@ internal class OneSignalImp : IOneSignal,
 
     override suspend fun setConsentRequired(required: Boolean) =
         withContext(ioDispatcher) {
-            _consentRequired = required
-            configModel.consentRequired = required
+            consentRequired = required
         }
 
     override suspend fun getConsentGiven(): Boolean =
@@ -769,8 +768,7 @@ internal class OneSignalImp : IOneSignal,
 
     override suspend fun setConsentGiven(value: Boolean) =
         withContext(ioDispatcher) {
-            _consentGiven = value
-            configModel.consentGiven = value
+            consentGiven = value
         }
 
     override suspend fun getDisableGMSMissingPrompt(): Boolean =
