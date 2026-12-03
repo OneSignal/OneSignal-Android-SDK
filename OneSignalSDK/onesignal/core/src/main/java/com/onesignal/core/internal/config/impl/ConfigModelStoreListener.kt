@@ -139,6 +139,11 @@ internal class ConfigModelStoreListener(
                     config.sdkRemoteFeatureFlags = _configModelStore.model.sdkRemoteFeatureFlags
                     config.sdkRemoteFeatureFlagMetadata = _configModelStore.model.sdkRemoteFeatureFlagMetadata
 
+                    // Same for consent, which an app can set from any thread. A setter can still
+                    // land between here and replace().
+                    config.consentRequired = params.requiresUserPrivacyConsent ?: _configModelStore.model.consentRequired
+                    config.consentGiven = _configModelStore.model.consentGiven
+
                     _configModelStore.replace(config, ModelChangeTags.HYDRATE)
                     success = true
                 } catch (ex: BackendException) {

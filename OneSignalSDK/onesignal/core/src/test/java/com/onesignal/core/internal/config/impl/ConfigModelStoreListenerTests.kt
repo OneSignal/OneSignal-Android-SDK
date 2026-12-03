@@ -142,6 +142,72 @@ class ConfigModelStoreListenerTests : FunSpec({
         store.model.sdkRemoteFeatureFlagMetadata shouldBe """{"sdk_background_threading":{"x":1}}"""
     }
 
+    // Runs one fetch on a real store. [duringWindow] runs between the snapshot and replace(), the
+    // same way the feature flag test above lands its write there.
+    suspend fun hydrateWithWriteInWindow(
+        store: ConfigModelStore,
+        remoteConsentRequired: Boolean? = null,
+        duringWindow: () -> Unit,
+    ) {
+        val params = mockk<ParamsObject>(relaxed = true)
+        // A relaxed mock answers false here, which would overwrite consentRequired.
+        every { params.requiresUserPrivacyConsent } returns remoteConsentRequired
+        every { params.locationShared } answers {
+            duringWindow()
+            null
+        }
+
+        val paramsBackend = mockk<IParamsBackendService>()
+        coEvery { paramsBackend.fetchParams(any(), any()) } returns params
+
+        val pushSub = mockk<IPushSubscription>(relaxed = true)
+        val subscriptionManager = mockk<ISubscriptionManager>()
+        every { subscriptionManager.subscriptions } returns SubscriptionList(emptyList(), pushSub)
+
+        ConfigModelStoreListener(store, paramsBackend, subscriptionManager).start()
+        awaitIO()
+    }
+
+    // The same window as the feature flag tests above, for the consent values an app can set from
+    // any thread. The stale snapshot used to win, so a withdrawal came back as granted, with no
+    // change event, and was persisted that way.
+    test("fetchParams does not clobber a consent withdrawal written between snapshot and replace") {
+        val store = ConfigModelStore(MockPreferencesService())
+        store.model.appId = "test-app-id"
+        store.model.consentRequired = true
+        store.model.consentGiven = true
+
+        hydrateWithWriteInWindow(store) { store.model.consentGiven = false }
+
+        store.model.consentGiven shouldBe false
+        store.model.isAwaitingConsent shouldBe true
+        store.model.isInitializedWithRemote shouldBe true
+    }
+
+    // The snapshot had no requirement, so the replace used to drop the one set during the window
+    // and leave the SDK ungated.
+    test("fetchParams does not clobber a consent requirement written between snapshot and replace") {
+        val store = ConfigModelStore(MockPreferencesService())
+        store.model.appId = "test-app-id"
+
+        hydrateWithWriteInWindow(store) { store.model.consentRequired = true }
+
+        store.model.consentRequired shouldBe true
+        store.model.isAwaitingConsent shouldBe true
+    }
+
+    // The backend does not send requires_user_privacy_consent today. If it ever does, it still
+    // overrides the app's value, as it did before the live re-read.
+    test("a remote consent requirement still overrides the live value") {
+        val store = ConfigModelStore(MockPreferencesService())
+        store.model.appId = "test-app-id"
+        store.model.consentRequired = false
+
+        hydrateWithWriteInWindow(store, remoteConsentRequired = true) {}
+
+        store.model.consentRequired shouldBe true
+    }
+
     test("no params are fetched at start while consent is required and not given") {
         val harness = ConsentHarness { it.consentRequired = true }
 
