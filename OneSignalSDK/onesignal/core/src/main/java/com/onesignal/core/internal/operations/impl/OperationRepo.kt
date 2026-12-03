@@ -446,6 +446,7 @@ internal class OperationRepo(
     private suspend fun awaitExecutionAllowedIfNeeded(): Boolean {
         if (!isExecutionAllowed()) {
             if (!hasQueuedOperations() && !isDrainRequested()) return false
+            requestBackgroundSchedule()
             while (!isExecutionAllowed()) {
                 waiter.waitForWake()
             }

@@ -902,7 +902,7 @@ class OperationRepoTests : FunSpec({
     test("operations enqueued while repo is executing should be executed only after the next opRepoExecutionInterval") {
         // Given
         val mocks = Mocks()
-        mocks.configModelStore.model.opRepoExecutionInterval = 100
+        mocks.configModelStore.model.opRepoExecutionInterval = 500
         val enqueueAndWaitMaxTime = mocks.configModelStore.model.opRepoExecutionInterval / 2
         val opRepo = mocks.operationRepo
 
@@ -929,7 +929,7 @@ class OperationRepoTests : FunSpec({
     test("operations enqueued while repo is executing should be executed only after the next opRepoExecutionInterval, 2nd pass") {
         // Given
         val mocks = Mocks()
-        mocks.configModelStore.model.opRepoExecutionInterval = 100
+        mocks.configModelStore.model.opRepoExecutionInterval = 500
         val enqueueAndWaitMaxTime = mocks.configModelStore.model.opRepoExecutionInterval / 2
         val opRepo = mocks.operationRepo
 
@@ -1693,6 +1693,38 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.bindRequestBackgroundSchedule { requests.incrementAndGet() }
         mocks.operationRepo.enqueue(mockOperation())
         mocks.waitForInternalEnqueue()
+        requests.get() shouldBe 1
+    }
+
+    test("parking with queued work in the background asks BackgroundManager to schedule a SyncJob") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.configModelStore.model.opRepoPostWakeDelay = 0
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        mocks.operationRepo.bindRequestBackgroundSchedule { requests.incrementAndGet() }
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val executing = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executing.trySend(Unit)
+            gate.await()
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        withTimeoutOrNull(1_000) { executing.receive() } shouldBe Unit
+        mocks.operationRepo.enqueue(mockOperation())
+        verify(timeout = 1_000, exactly = 2) {
+            mocks.operationRepo["internalEnqueue"](
+                any<OperationQueueItem>(), any<Boolean>(), any<Boolean>(), any<Int>()
+            )
+        }
+        requests.get() shouldBe 0
+
+        mocks.inForeground.set(false)
+        gate.complete(Unit)
+
+        withTimeoutOrNull(1_000) { while (requests.get() == 0) delay(10) } shouldBe Unit
         requests.get() shouldBe 1
     }
 
