@@ -4,6 +4,7 @@ import android.app.Activity
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.common.threading.withMain
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.inAppMessages.internal.InAppMessage
@@ -172,6 +173,57 @@ class InAppDisplayerDismissCleanupTests : FunSpec({
             getLastInstance(displayer).shouldNotBeNull()
         }
     }
+
+    // The HTML GET passes HttpClient's consent check when it starts, and the response can arrive
+    // after a withdrawal. A WebView opened then loads the message's assets through Chromium,
+    // which no consent check in the SDK sees.
+    test("a message whose HTML arrives after consent was withdrawn is queued again, not displayed") {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val store =
+            MockHelper.configModelStore {
+                it.consentRequired = true
+                it.consentGiven = true
+            }
+        val backend = mockBackend()
+        val fetched = GetIAMDataResponse(htmlContent(), false)
+        coEvery { backend.getIAMData(any(), any(), any()) } answers {
+            store.model.consentGiven = false
+            fetched
+        }
+        val influenceManager = mockk<IInfluenceManager>(relaxed = true)
+        val displayer = createDisplayer(mockApplicationService(activity), mockk(relaxed = true), backend, store, influenceManager)
+
+        runBlocking {
+            // null makes the manager queue the message again, where its consent check parks it.
+            // false would mark it dismissed until the process restarts.
+            displayer.displayMessage(InAppMessage("test-iam", MockHelper.time(1))) shouldBe null
+        }
+
+        getLastInstance(displayer).shouldBeNull()
+        verify(exactly = 0) { influenceManager.onInAppMessageDisplayed(any()) }
+    }
+
+    test("a preview whose HTML arrives after consent was withdrawn is not displayed") {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val store =
+            MockHelper.configModelStore {
+                it.consentRequired = true
+                it.consentGiven = true
+            }
+        val backend = mockBackend()
+        val fetched = htmlContent()
+        coEvery { backend.getIAMPreviewData(any(), any()) } answers {
+            store.model.consentGiven = false
+            fetched
+        }
+        val displayer = createDisplayer(mockApplicationService(activity), mockk(relaxed = true), backend, store)
+
+        runBlocking {
+            displayer.displayPreviewMessage("preview-uuid") shouldBe false
+        }
+
+        getLastInstance(displayer).shouldBeNull()
+    }
 })
 
 private fun mockApplicationService(activity: Activity): IApplicationService {
@@ -183,14 +235,16 @@ private fun mockApplicationService(activity: Activity): IApplicationService {
     return applicationService
 }
 
+private fun htmlContent(): InAppMessageContent =
+    InAppMessageContent(
+        JSONObject()
+            .put("html", "<html></html>")
+            .put("display_duration", 0),
+    )
+
 private fun mockBackend(): IInAppBackendService {
     val backend = mockk<IInAppBackendService>()
-    val content =
-        InAppMessageContent(
-            JSONObject()
-                .put("html", "<html></html>")
-                .put("display_duration", 0),
-        )
+    val content = htmlContent()
     coEvery { backend.getIAMData(any(), any(), any()) } returns GetIAMDataResponse(content, false)
     coEvery { backend.getIAMPreviewData(any(), any()) } returns content
     return backend
@@ -200,14 +254,16 @@ private fun createDisplayer(
     applicationService: IApplicationService,
     lifecycle: IInAppLifecycleService,
     backend: IInAppBackendService,
+    configModelStore: ConfigModelStore = MockHelper.configModelStore(),
+    influenceManager: IInfluenceManager = mockk(relaxed = true),
 ): InAppDisplayer =
     InAppDisplayer(
         applicationService,
         lifecycle,
         mockk<IInAppMessagePromptFactory>(relaxed = true),
         backend,
-        mockk<IInfluenceManager>(relaxed = true),
-        MockHelper.configModelStore(),
+        influenceManager,
+        configModelStore,
         MockHelper.languageContext(),
         MockHelper.time(1),
     )
