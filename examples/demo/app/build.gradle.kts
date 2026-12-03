@@ -51,7 +51,7 @@ if (hasGoogleServices && !huaweiOnly) {
 
 // Set via `local.properties` (ONESIGNAL_APP_ID=...) or `-PONESIGNAL_APP_ID=...`; falls back to
 // the shared example app.
-val defaultOnesignalAppId = "3e9392ef-2e75-4934-abe5-6809a8a22187"
+val defaultOnesignalAppId = "fff63cd0-9c9f-4ffc-b6c4-147967ecc8b8"
 val onesignalAppId: String = demoOverride("ONESIGNAL_APP_ID") ?: defaultOnesignalAppId
 
 // Off by default so local and release builds keep the legacy token path. E2E opts in with
