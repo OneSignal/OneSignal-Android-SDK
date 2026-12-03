@@ -1728,6 +1728,36 @@ class OperationRepoTests : FunSpec({
         requests.get() shouldBe 1
     }
 
+    test("backgroundRun waits for an in-flight request after the drain times out") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.inForeground.set(false)
+        mocks.configModelStore.model.opRepoAwaitTimeout = 100
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val executing = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val executions = java.util.concurrent.atomic.AtomicInteger(0)
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            executions.incrementAndGet()
+            executing.trySend(Unit)
+            gate.await()
+            ExecutionResponse(ExecutionResult.SUCCESS)
+        }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        val run = launch { mocks.operationRepo.backgroundRun() }
+        withTimeoutOrNull(1_000) { executing.receive() } shouldBe Unit
+
+        delay(300)
+        run.isCompleted shouldBe false
+
+        gate.complete(Unit)
+        withTimeoutOrNull(1_000) { run.join() } shouldBe Unit
+        delay(300)
+        executions.get() shouldBe 1
+    }
+
     test("op enqueued while parked in the background runs after foregrounding without another wake") {
         val mocks = Mocks()
         mocks.holdBackgroundHttp.set(true)

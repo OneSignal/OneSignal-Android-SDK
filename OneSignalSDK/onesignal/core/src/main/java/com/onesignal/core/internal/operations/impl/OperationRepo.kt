@@ -117,6 +117,9 @@ internal class OperationRepo(
     // SyncJobService is holding the process via backgroundRun().
     private val backgroundExecutionHold = AtomicBoolean(false)
     private val drainLock = Any()
+
+    // Guarded by drainLock. Set while an HTTP execution is on the wire so backgroundRun can wait for it.
+    private var inFlightExecution: CompletableDeferred<Unit>? = null
     private var drainCompletion: CompletableDeferred<Unit>? = null
 
     // Defaults to foreground so tests and pre-bind startup still execute. Wired from
@@ -192,16 +195,30 @@ internal class OperationRepo(
         synchronized(drainLock) {
             drainCompletion = finished
         }
+        var timedOut = false
+        var inFlight: CompletableDeferred<Unit>? = null
         try {
             waiter.wake(LoopWaiterMessage(force = true))
             val timeoutMs = _configModelStore.model.opRepoAwaitTimeout
-            withTimeoutOrNull(timeoutMs) { finished.await() }
-                ?: Logging.warn("OperationRepo.backgroundRun timed out after $timeoutMs ms")
+            if (withTimeoutOrNull(timeoutMs) { finished.await() } == null) {
+                Logging.warn("OperationRepo.backgroundRun timed out after $timeoutMs ms")
+                timedOut = true
+            }
         } finally {
             synchronized(drainLock) {
                 drainCompletion = null
+                backgroundExecutionHold.set(false)
+                inFlight = inFlightExecution
             }
-            backgroundExecutionHold.set(false)
+            waiter.wake(LoopWaiterMessage(force = false))
+        }
+        // The hold is already cleared, so nothing new starts; wait for the request already on the wire.
+        if (timedOut) {
+            inFlight?.let { request ->
+                val httpTimeoutMs = _configModelStore.model.httpTimeout.toLong()
+                withTimeoutOrNull(httpTimeoutMs) { request.await() }
+                    ?: Logging.warn("OperationRepo.backgroundRun: in-flight request still running after $httpTimeoutMs ms")
+            }
         }
     }
 
@@ -404,20 +421,9 @@ internal class OperationRepo(
         enqueueIntoBucket++
         while (!paused) {
             // Do not start HTTP on the daemon thread while backgrounded unless SyncJob holds us.
-            if (!awaitExecutionAllowedIfNeeded()) {
-                waitForNewOperationAndExecutionInterval()
-                enqueueIntoBucket++
-                continue
-            }
-
-            val ops = getNextOps(executeBucket)
-            if (Logging.atLogLevel(LogLevel.DEBUG)) {
-                val queueSnapshotForLogging = synchronized(queue) { queue.toList() }
-                Logging.debug("processQueueForever:ops:\n$ops\nqueue(${queueSnapshotForLogging.size}):\n$queueSnapshotForLogging")
-            }
-
+            val ops = if (awaitExecutionAllowedIfNeeded()) takeOpsForExecution() else null
             if (ops != null) {
-                executeOperations(ops)
+                executeTracked(ops)
                 // Allows for any subsequent operations (beyond the first one
                 // that woke us) to be enqueued before we pull from the queue.
                 delay(_configModelStore.model.opRepoPostWakeDelay)
@@ -428,6 +434,34 @@ internal class OperationRepo(
             }
         }
         Logging.debug("OperationRepo is paused")
+    }
+
+    /**
+     * Checks the gate and dequeues in one step, so backgroundRun either sees the request
+     * started here or the gate is already closed. Null when the gate is closed or nothing can run.
+     */
+    private fun takeOpsForExecution(): List<OperationQueueItem>? {
+        val ops =
+            synchronized(drainLock) {
+                if (!isExecutionAllowed()) return null
+                getNextOps(executeBucket)?.also { inFlightExecution = CompletableDeferred() }
+            }
+        if (Logging.atLogLevel(LogLevel.DEBUG)) {
+            val queueSnapshotForLogging = synchronized(queue) { queue.toList() }
+            Logging.debug("processQueueForever:ops:\n$ops\nqueue(${queueSnapshotForLogging.size}):\n$queueSnapshotForLogging")
+        }
+        return ops
+    }
+
+    private suspend fun executeTracked(ops: List<OperationQueueItem>) {
+        try {
+            executeOperations(ops)
+        } finally {
+            synchronized(drainLock) {
+                inFlightExecution?.complete(Unit)
+                inFlightExecution = null
+            }
+        }
     }
 
     private fun isExecutionAllowed(): Boolean {
