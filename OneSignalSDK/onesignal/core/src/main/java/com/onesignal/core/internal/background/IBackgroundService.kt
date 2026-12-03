@@ -15,6 +15,9 @@ interface IBackgroundService {
      */
     val scheduleBackgroundRunIn: Long?
 
+    /** Lower values run first within one background run. */
+    val backgroundRunOrder: Int get() = 0
+
     /**
      * Run the background service.
      * WARNING: This may not follow your scheduleBackgroundRunIn schedule:

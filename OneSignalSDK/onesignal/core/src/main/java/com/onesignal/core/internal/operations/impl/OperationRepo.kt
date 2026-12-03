@@ -152,6 +152,9 @@ internal class OperationRepo(
         initialized.await()
     }
 
+    // Runs after the other services so work they enqueue (such as session end) is drained.
+    override val backgroundRunOrder: Int = 1
+
     /**
      * Ask SyncJob to wake when there is queued work. BackgroundManager clamps delays below
      * 5s up to 5s, which matches the default opRepoExecutionInterval batching window.
