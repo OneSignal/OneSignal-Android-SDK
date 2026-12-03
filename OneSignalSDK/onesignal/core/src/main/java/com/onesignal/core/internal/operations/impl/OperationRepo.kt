@@ -7,7 +7,6 @@ import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
-import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
 import com.onesignal.core.internal.operations.ExecutionResult
@@ -359,7 +358,7 @@ internal class OperationRepo(
                 args: ModelChangedArgs,
                 tag: String,
             ) {
-                if (_configModelStore.model.consentWaitEnded(args)) {
+                if (_configModelStore.model.didConsentWaitEnd(args)) {
                     waiter.wake(LoopWaiterMessage(false))
                 }
             }

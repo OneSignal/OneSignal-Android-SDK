@@ -21,7 +21,6 @@ import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
-import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.language.ILanguageContext
 import com.onesignal.core.internal.startup.IStartableService
@@ -279,7 +278,7 @@ internal class InAppMessagesManager(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (_configModelStore.model.consentWaitEnded(args)) {
+        if (_configModelStore.model.didConsentWaitEnd(args)) {
             suspendifyOnDefault {
                 resumeDisplayQueue()
             }

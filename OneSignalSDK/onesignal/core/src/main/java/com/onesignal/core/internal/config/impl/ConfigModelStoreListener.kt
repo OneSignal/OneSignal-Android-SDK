@@ -8,7 +8,6 @@ import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.backend.IParamsBackendService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
-import com.onesignal.core.internal.config.consentWaitEnded
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.user.internal.jwt.JwtRequirement
@@ -49,7 +48,7 @@ internal class ConfigModelStoreListener(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (args.property != ConfigModel::appId.name && !_configModelStore.model.consentWaitEnded(args)) {
+        if (args.property != ConfigModel::appId.name && !_configModelStore.model.didConsentWaitEnd(args)) {
             return
         }
 

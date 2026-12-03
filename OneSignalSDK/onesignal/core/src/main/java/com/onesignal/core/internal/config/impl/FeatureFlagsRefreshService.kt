@@ -11,7 +11,6 @@ import com.onesignal.core.internal.backend.IFeatureFlagsBackendService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelChangeTags
 import com.onesignal.core.internal.config.ConfigModelStore
-import com.onesignal.core.internal.config.isConsentChange
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.debug.internal.logging.Logging
 import kotlinx.coroutines.CancellationException
@@ -97,7 +96,7 @@ internal class FeatureFlagsRefreshService(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (args.property != ConfigModel::appId.name && !args.isConsentChange) {
+        if (args.property != ConfigModel::appId.name && !ConfigModel.isConsentChange(args)) {
             return
         }
         if (applicationService.isInForeground) {

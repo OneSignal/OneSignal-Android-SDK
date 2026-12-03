@@ -7,7 +7,6 @@ import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
-import com.onesignal.core.internal.config.isConsentChange
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.crash.AnrConstants
@@ -171,7 +170,7 @@ internal class LoggerLifecycleManager(
 
     @Suppress("TooGenericExceptionCaught")
     override fun onModelUpdated(args: ModelChangedArgs, tag: String) {
-        if (!args.isConsentChange || !ObservabilitySdkSupport.isSupported) return
+        if (!ConfigModel.isConsentChange(args) || !ObservabilitySdkSupport.isSupported) return
         // Apps can set consent on the main thread, and stopping telemetry can
         // wait on an in-flight send.
         suspendifyOnIO {
