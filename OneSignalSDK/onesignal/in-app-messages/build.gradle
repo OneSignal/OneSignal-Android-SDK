@@ -64,7 +64,7 @@ ext {
 }
 
 dependencies {
-    implementation project(':OneSignal:core')
+    api project(':OneSignal:core')
     implementation project(':OneSignal:notifications')
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion"
