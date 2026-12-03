@@ -19,6 +19,8 @@ import io.kotest.matchers.types.beInstanceOf
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
@@ -414,6 +416,36 @@ class HttpClientTests : FunSpec({
 
         listOf(whileGiven.statusCode, afterWithdrawal.statusCode, afterGrant.statusCode) shouldBe listOf(200, 0, 200)
         mocks.factory.connections.size shouldBe 2
+    }
+
+    // A request passes the consent check on entry and can then wait out a Retry-After for up to
+    // maxRetryAfter. A withdrawal during that wait used to be missed, so the request still went out.
+    test("a request that waited out a Retry-After is not sent when consent was withdrawn during the wait") {
+        val mocks = Mocks()
+        mocks.mockConfigModel.model.consentRequired = true
+        mocks.mockConfigModel.model.consentGiven = true
+
+        // Retry-After is read in whole seconds, so one second is the shortest wait there is.
+        val retryAfterResponse = MockHttpConnectionFactory.MockResponse()
+        retryAfterResponse.status = 429
+        retryAfterResponse.mockProps["Retry-After"] = "1"
+        retryAfterResponse.errorResponseBody = "{}"
+        mocks.factory.mockResponse = retryAfterResponse
+        mocks.httpClient.post("URL", JSONObject())
+
+        val okResponse = MockHttpConnectionFactory.MockResponse()
+        okResponse.status = 200
+        okResponse.responseBody = "{}"
+        mocks.factory.mockResponse = okResponse
+
+        val parked = async { mocks.httpClient.get("URL") }
+        delay(100)
+        mocks.mockConfigModel.model.consentGiven = false
+        val response = parked.await()
+
+        response.statusCode shouldBe 0
+        // Only the POST that set the Retry-After opened a connection.
+        mocks.factory.connections.size shouldBe 1
     }
 
     test("requests go out when consent is not required") {

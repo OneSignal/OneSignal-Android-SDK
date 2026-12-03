@@ -117,6 +117,14 @@ internal class HttpClient(
 
         val job =
             launchOnIO {
+                // makeRequest checked consent before the Retry-After wait and the wait for an
+                // IO thread, and consent can be withdrawn during either.
+                if (_configModelStore.model.isAwaitingConsent) {
+                    Logging.debug("HttpClient: ${method ?: "GET"} $url not sent, privacy consent was withdrawn while it waited")
+                    retVal = HttpResponse(0, null, null)
+                    return@launchOnIO
+                }
+
                 var httpResponse = -1
                 var con: HttpURLConnection? = null
 
