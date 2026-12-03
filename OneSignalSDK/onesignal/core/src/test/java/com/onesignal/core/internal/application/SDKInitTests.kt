@@ -6,10 +6,13 @@ import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider.getApplicationContext
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.common.AndroidUtils
+import com.onesignal.common.services.IServiceProvider
 import com.onesignal.common.threading.OneSignalDispatchers
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys.PREFS_LEGACY_APP_ID
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.internal.InitState
 import com.onesignal.internal.OneSignalImp
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
@@ -593,6 +596,51 @@ class SDKInitTests : FunSpec({
 
             results.toList() shouldBe listOf(false, false, false)
         }
+    }
+
+    // initWithContext returns while init still runs on the IO pool, so an app can call a consent
+    // setter after init has copied the stored values into the config model and before it reports
+    // SUCCESS. The setter used to write only its local copy in that window and nothing copied it
+    // again, so every consent check kept reading the old value for the rest of the session.
+    // OneSignalImpV2 has the same guard, with its own test in SDKInitV2Tests.
+    fun duringLateInit(os: OneSignalImp, block: () -> Unit) {
+        val state = OneSignalImp::class.java.getDeclaredField("initState").apply { isAccessible = true }
+        state.set(os, InitState.IN_PROGRESS)
+        try {
+            block()
+        } finally {
+            state.set(os, InitState.SUCCESS)
+        }
+    }
+
+    test("a consent withdrawal set late in init reaches the config model") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.consentRequired = true
+        os.consentGiven = true
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+
+        duringLateInit(os) { os.consentGiven = false }
+
+        // Lost, the session would keep sending with consent withdrawn.
+        model.consentGiven shouldBe false
+        model.isAwaitingConsent shouldBe true
+    }
+
+    test("a consent requirement set late in init reaches the config model") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+
+        duringLateInit(os) { os.consentRequired = true }
+
+        // Lost on a first launch, nothing would be gated for the whole session.
+        model.consentRequired shouldBe true
+        model.isAwaitingConsent shouldBe true
     }
 
     test("initWithContextSuspend returns once init is SUCCESS even when the IO dispatcher is saturated") {
