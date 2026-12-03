@@ -144,6 +144,13 @@ internal class ConfigModelStoreListener(
                     config.consentRequired = params.requiresUserPrivacyConsent ?: _configModelStore.model.consentRequired
                     config.consentGiven = _configModelStore.model.consentGiven
 
+                    // The request can outlast a withdrawal or a newer fetch. A hydrate marks the
+                    // config as fetched, which starts push token registration.
+                    if (isRetryOver(generation)) {
+                        Logging.debug("ConfigModelListener: dropping a stale parameters response for appId: $appId")
+                        return@suspendifyOnIO
+                    }
+
                     _configModelStore.replace(config, ModelChangeTags.HYDRATE)
                     success = true
                 } catch (ex: BackendException) {

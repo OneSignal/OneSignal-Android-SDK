@@ -1,6 +1,9 @@
 package com.onesignal.core.internal.config.impl
 
 import com.onesignal.common.exceptions.BackendException
+import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangeTags
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.backend.FCMParamsObject
 import com.onesignal.core.internal.backend.IParamsBackendService
 import com.onesignal.core.internal.backend.InfluenceParamsObject
@@ -181,19 +184,22 @@ class ConfigModelStoreListenerTests : FunSpec({
 
         store.model.consentGiven shouldBe false
         store.model.isAwaitingConsent shouldBe true
-        store.model.isInitializedWithRemote shouldBe true
+        // The response is dropped. Applying it would mark the config as fetched and start
+        // push token registration while consent is missing.
+        store.model.isInitializedWithRemote shouldBe false
     }
 
-    // The snapshot had no requirement, so the replace used to drop the one set during the window
-    // and leave the SDK ungated.
+    // The snapshot had no requirement, so the replace used to drop the one set during the window.
+    // Consent is given here, so the response is still applied and has to keep the new value.
     test("fetchParams does not clobber a consent requirement written between snapshot and replace") {
         val store = ConfigModelStore(MockPreferencesService())
         store.model.appId = "test-app-id"
+        store.model.consentGiven = true
 
         hydrateWithWriteInWindow(store) { store.model.consentRequired = true }
 
         store.model.consentRequired shouldBe true
-        store.model.isAwaitingConsent shouldBe true
+        store.model.isInitializedWithRemote shouldBe true
     }
 
     // The backend does not send requires_user_privacy_consent today. If it ever does, it still
@@ -295,6 +301,46 @@ class ConfigModelStoreListenerTests : FunSpec({
         harness.store.model.isInitializedWithRemote shouldBe false
     }
 
+    // The loop checked consent only before each attempt, so a response already on the wire was
+    // applied after a withdrawal. That hydrate marks the config as fetched, which lets a fresh
+    // FCM install register for a push token with consent missing.
+    test("a response that arrives after consent was withdrawn is not applied") {
+        val harness = ConsentHarness {
+            it.consentRequired = true
+            it.consentGiven = true
+        }
+        harness.onFetch = { harness.store.model.consentGiven = false }
+
+        harness.listener.start()
+        awaitIO()
+
+        harness.fetches shouldBe 1
+        harness.hydrates shouldBe 0
+        harness.store.model.isInitializedWithRemote shouldBe false
+    }
+
+    // A withdrawal and a new grant during the request start a second fetch. The first response
+    // is now stale and used to be applied as well, in whichever order the two arrived.
+    test("a response from a superseded fetch is not applied") {
+        val harness = ConsentHarness {
+            it.consentRequired = true
+            it.consentGiven = true
+        }
+        harness.onFetch = {
+            if (harness.fetches == 1) {
+                harness.store.model.consentGiven = false
+                harness.store.model.consentGiven = true
+            }
+        }
+
+        harness.listener.start()
+        awaitIO()
+
+        harness.fetches shouldBe 2
+        harness.hydrates shouldBe 1
+        harness.store.model.isInitializedWithRemote shouldBe true
+    }
+
     test("a grant during the backoff replaces the waiting retry loop instead of adding a second one") {
         val harness = ConsentHarness {
             it.consentRequired = true
@@ -325,6 +371,29 @@ private class ConsentHarness(
 
     var fetches = 0
     var failures = 0
+    var hydrates = 0
+
+    // Runs while a request is in flight, after it is counted.
+    var onFetch: () -> Unit = {}
+
+    init {
+        store.subscribe(
+            object : ISingletonModelStoreChangeHandler<ConfigModel> {
+                override fun onModelReplaced(
+                    model: ConfigModel,
+                    tag: String,
+                ) {
+                    if (tag == ModelChangeTags.HYDRATE) hydrates++
+                }
+
+                override fun onModelUpdated(
+                    args: ModelChangedArgs,
+                    tag: String,
+                ) {
+                }
+            },
+        )
+    }
 
     // Use a real ParamsObject because a relaxed mock returns false for
     // requiresUserPrivacyConsent and overwrites consentRequired.
@@ -332,6 +401,7 @@ private class ConsentHarness(
         mockk<IParamsBackendService>().also {
             coEvery { it.fetchParams(any(), any()) } answers {
                 fetches++
+                onFetch()
                 if (failures-- > 0) throw BackendException(0)
                 ParamsObject(
                     influenceParams = InfluenceParamsObject(),
