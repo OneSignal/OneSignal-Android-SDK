@@ -1,10 +1,12 @@
 package com.onesignal.core.internal.background.impl
 
 import com.onesignal.common.threading.OneSignalDispatchers
+import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.MockHelper
 import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -82,5 +84,36 @@ class BackgroundManagerTests : FunSpec({
             OneSignalDispatchers.launchOnSerialIO(any<suspend () -> Unit>())
             OneSignalDispatchers.launchOnSerialIO(any<suspend () -> Unit>())
         }
+    }
+
+    test("runBackgroundServices runs services in backgroundRunOrder regardless of registration order") {
+        val calls = mutableListOf<String>()
+        val session =
+            object : IBackgroundService {
+                override val scheduleBackgroundRunIn: Long? = null
+
+                override suspend fun backgroundRun() {
+                    calls.add("session")
+                }
+            }
+        val opRepo =
+            object : IBackgroundService {
+                override val scheduleBackgroundRunIn: Long? = null
+                override val backgroundRunOrder: Int = 1
+
+                override suspend fun backgroundRun() {
+                    calls.add("opRepo")
+                }
+            }
+        val backgroundManager =
+            BackgroundManager(
+                MockHelper.applicationService(),
+                MockHelper.time(0L),
+                listOf(opRepo, session),
+            )
+
+        backgroundManager.runBackgroundServices()
+
+        calls shouldBe listOf("session", "opRepo")
     }
 })

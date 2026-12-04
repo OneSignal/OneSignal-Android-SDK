@@ -3,6 +3,7 @@ package com.onesignal.core.internal.operations.impl
 import com.onesignal.common.IDManager
 import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
+import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
@@ -28,6 +29,7 @@ import kotlinx.coroutines.newSingleThreadContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
@@ -41,7 +43,7 @@ internal class OperationRepo(
     private val _newRecordState: NewRecordsState,
     private val _jwtTokenStore: JwtTokenStore,
     private val _identityVerificationService: IdentityVerificationService,
-) : IOperationRepo, IStartableService {
+) : IOperationRepo, IStartableService, IBackgroundService {
 
     internal class OperationQueueItem(
         val operation: Operation,
@@ -111,12 +113,113 @@ internal class OperationRepo(
     // Guarded by queue. Set by a force that lands while ops are out of the queue executing.
     private var forcedDuringExecute = false
 
+    // When true, processQueueForever may start HTTP while the app is backgrounded because
+    // SyncJobService is holding the process via backgroundRun().
+    private val backgroundExecutionHold = AtomicBoolean(false)
+    private val drainLock = Any()
+
+    // Guarded by drainLock. Set while an HTTP execution is on the wire so backgroundRun can wait for it.
+    private var inFlightExecution: CompletableDeferred<Unit>? = null
+    private var drainCompletion: CompletableDeferred<Unit>? = null
+
+    // Defaults to foreground so tests and pre-bind startup still execute. Wired from
+    // OperationRetryTrigger to the live IApplicationService.isInForeground.
+    @Volatile
+    private var isInForeground: () -> Boolean = { true }
+
+    // Absent/off = legacy daemon execute. Wired from OperationRetryTrigger to
+    // FeatureFlag.SDK_OPREPO_BACKGROUND_HOLD.
+    @Volatile
+    private var holdBackgroundHttp: () -> Boolean = { false }
+
     internal var jitter: () -> Double = { Random.nextDouble(MIN_JITTER, 1.0) }
+
+    internal fun bindIsInForeground(isInForeground: () -> Boolean) {
+        this.isInForeground = isInForeground
+    }
+
+    internal fun bindHoldBackgroundHttp(enabled: () -> Boolean) {
+        this.holdBackgroundHttp = enabled
+    }
+
+    @Volatile
+    private var requestBackgroundSchedule: () -> Unit = {}
+
+    internal fun bindRequestBackgroundSchedule(request: () -> Unit) {
+        this.requestBackgroundSchedule = request
+    }
 
     private val initialized = CompletableDeferred<Unit>()
 
     override suspend fun awaitInitialized() {
         initialized.await()
+    }
+
+    // Runs after the other services so work they enqueue (such as session end) is drained.
+    override val backgroundRunOrder: Int = 1
+
+    /**
+     * Ask SyncJob to wake when there is queued work. BackgroundManager clamps delays below
+     * 5s up to 5s, which matches the default opRepoExecutionInterval batching window.
+     * Null when [holdBackgroundHttp] is off so we do not change SyncJob scheduling.
+     */
+    override val scheduleBackgroundRunIn: Long?
+        get() {
+            if (!holdBackgroundHttp() || paused) return null
+            // getNextOps returns nothing until identity verification resolves, so a run would be a no-op.
+            if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) return null
+            val now = _time.elapsedRealtimeMillis
+            val newCodePathsRun = _identityVerificationService.newCodePathsRun
+            val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
+            return synchronized(queue) {
+                if (findStartingOp(now, null, newCodePathsRun, ivBehaviorActive) != null) {
+                    0L
+                } else {
+                    queue.map { it.retryAt }.filter { it > now }.minOrNull()?.minus(now)
+                }
+            }
+        }
+
+    /**
+     * Drain due ops while SyncJob holds the process. The forever loop is the only execute
+     * path; this arms a hold, force-wakes it, and waits until it has nothing left to run.
+     * No-op when [holdBackgroundHttp] is off (interface stays registered either way).
+     */
+    override suspend fun backgroundRun() {
+        if (!holdBackgroundHttp()) return
+        awaitInitialized()
+        if (!hasQueuedOperations()) return
+
+        backgroundExecutionHold.set(true)
+        val finished = CompletableDeferred<Unit>()
+        synchronized(drainLock) {
+            drainCompletion = finished
+        }
+        var timedOut = false
+        var inFlight: CompletableDeferred<Unit>? = null
+        try {
+            waiter.wake(LoopWaiterMessage(force = true))
+            val timeoutMs = _configModelStore.model.opRepoAwaitTimeout
+            if (withTimeoutOrNull(timeoutMs) { finished.await() } == null) {
+                Logging.warn("OperationRepo.backgroundRun timed out after $timeoutMs ms")
+                timedOut = true
+            }
+        } finally {
+            synchronized(drainLock) {
+                drainCompletion = null
+                backgroundExecutionHold.set(false)
+                inFlight = inFlightExecution
+            }
+            waiter.wake(LoopWaiterMessage(force = false))
+        }
+        // The hold is already cleared, so nothing new starts; wait for the request already on the wire.
+        if (timedOut) {
+            inFlight?.let { request ->
+                val httpTimeoutMs = _configModelStore.model.httpTimeout.toLong()
+                withTimeoutOrNull(httpTimeoutMs) { request.await() }
+                    ?: Logging.warn("OperationRepo.backgroundRun: in-flight request still running after $httpTimeoutMs ms")
+            }
+        }
     }
 
     /** *** Buckets ***
@@ -305,6 +408,7 @@ internal class OperationRepo(
             }
         }
 
+        if (holdBackgroundHttp() && !isInForeground()) requestBackgroundSchedule()
         waiter.wake(LoopWaiterMessage(flush, 0))
     }
 
@@ -315,28 +419,88 @@ internal class OperationRepo(
     private suspend fun processQueueForever() {
         waitForNewOperationAndExecutionInterval()
         enqueueIntoBucket++
-        while (true) {
-            if (paused) {
-                Logging.debug("OperationRepo is paused")
-                return
-            }
-
-            val ops = getNextOps(executeBucket)
-            if (Logging.atLogLevel(LogLevel.DEBUG)) {
-                val queueSnapshotForLogging = synchronized(queue) { queue.toList() }
-                Logging.debug("processQueueForever:ops:\n$ops\nqueue(${queueSnapshotForLogging.size}):\n$queueSnapshotForLogging")
-            }
-
+        while (!paused) {
+            // Do not start HTTP on the daemon thread while backgrounded unless SyncJob holds us.
+            val ops = if (awaitExecutionAllowedIfNeeded()) takeOpsForExecution() else null
             if (ops != null) {
-                executeOperations(ops)
+                executeTracked(ops)
                 // Allows for any subsequent operations (beyond the first one
                 // that woke us) to be enqueued before we pull from the queue.
                 delay(_configModelStore.model.opRepoPostWakeDelay)
             } else {
+                completeDrainIfRequested()
                 waitForNewOperationAndExecutionInterval()
                 enqueueIntoBucket++
             }
         }
+        Logging.debug("OperationRepo is paused")
+    }
+
+    /**
+     * Checks the gate and dequeues in one step, so backgroundRun either sees the request
+     * started here or the gate is already closed. Null when the gate is closed or nothing can run.
+     */
+    private fun takeOpsForExecution(): List<OperationQueueItem>? {
+        val ops =
+            synchronized(drainLock) {
+                if (!isExecutionAllowed()) return null
+                getNextOps(executeBucket)?.also { inFlightExecution = CompletableDeferred() }
+            }
+        if (Logging.atLogLevel(LogLevel.DEBUG)) {
+            val queueSnapshotForLogging = synchronized(queue) { queue.toList() }
+            Logging.debug("processQueueForever:ops:\n$ops\nqueue(${queueSnapshotForLogging.size}):\n$queueSnapshotForLogging")
+        }
+        return ops
+    }
+
+    private suspend fun executeTracked(ops: List<OperationQueueItem>) {
+        try {
+            executeOperations(ops)
+        } finally {
+            synchronized(drainLock) {
+                inFlightExecution?.complete(Unit)
+                inFlightExecution = null
+            }
+        }
+    }
+
+    private fun isExecutionAllowed(): Boolean {
+        if (!holdBackgroundHttp()) return true
+        return isInForeground() || backgroundExecutionHold.get()
+    }
+
+    private fun hasQueuedOperations(): Boolean {
+        return synchronized(queue) { queue.isNotEmpty() }
+    }
+
+    private fun isDrainRequested(): Boolean {
+        return synchronized(drainLock) { drainCompletion != null }
+    }
+
+    /**
+     * @return false when backgrounded with nothing to run, so the caller should wait for work.
+     */
+    private suspend fun awaitExecutionAllowedIfNeeded(): Boolean {
+        if (!isExecutionAllowed()) {
+            if (!hasQueuedOperations() && !isDrainRequested()) return false
+            requestBackgroundSchedule()
+            while (!isExecutionAllowed()) {
+                waiter.waitForWake()
+            }
+            // Ops enqueued while parked took the current bucket; open a new one so they run now.
+            enqueueIntoBucket++
+        }
+        return true
+    }
+
+    private fun completeDrainIfRequested() {
+        val waiter =
+            synchronized(drainLock) {
+                val current = drainCompletion
+                drainCompletion = null
+                current
+            }
+        waiter?.complete(Unit)
     }
 
     override fun forceExecuteOperations() {
@@ -617,21 +781,7 @@ internal class OperationRepo(
         val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
         val now = _time.elapsedRealtimeMillis
         return synchronized(queue) {
-            // An op must not overtake an earlier op on the same record that is waiting to retry.
-            val waitingRecords = mutableSetOf<String>()
-            val startingOp =
-                queue.firstOrNull {
-                    if (it.retryAt > now) {
-                        waitingRecords.add(it.operation.applyToRecordId)
-                        return@firstOrNull false
-                    }
-                    it.operation.applyToRecordId !in waitingRecords &&
-                        it.operation.canStartExecute &&
-                        _newRecordState.canAccess(it.operation.applyToRecordId) &&
-                        it.bucket <= bucketFilter &&
-                        // Outer gate: skip IV JWT check entirely on old code path.
-                        (!newCodePathsRun || hasValidJwtIfRequired(_jwtTokenStore, it.operation, ivBehaviorActive))
-                }
+            val startingOp = findStartingOp(now, bucketFilter, newCodePathsRun, ivBehaviorActive)
 
             if (startingOp != null) {
                 queue.remove(startingOp)
@@ -645,6 +795,32 @@ internal class OperationRepo(
             } else {
                 null
             }
+        }
+    }
+
+    /**
+     * The starting-op rule shared by [getNextOps] and [scheduleBackgroundRunIn]. Pass a null
+     * [bucketFilter] to ignore buckets. THIS SHOULD BE CALLED WHILE THE QUEUE IS SYNCHRONIZED!!
+     */
+    private fun findStartingOp(
+        now: Long,
+        bucketFilter: Int?,
+        newCodePathsRun: Boolean,
+        ivBehaviorActive: Boolean,
+    ): OperationQueueItem? {
+        // An op must not overtake an earlier op on the same record that is waiting to retry.
+        val waitingRecords = mutableSetOf<String>()
+        return queue.firstOrNull {
+            if (it.retryAt > now) {
+                waitingRecords.add(it.operation.applyToRecordId)
+                return@firstOrNull false
+            }
+            it.operation.applyToRecordId !in waitingRecords &&
+                it.operation.canStartExecute &&
+                _newRecordState.canAccess(it.operation.applyToRecordId) &&
+                (bucketFilter == null || it.bucket <= bucketFilter) &&
+                // Outer gate: skip IV JWT check entirely on old code path.
+                (!newCodePathsRun || hasValidJwtIfRequired(_jwtTokenStore, it.operation, ivBehaviorActive))
         }
     }
 
