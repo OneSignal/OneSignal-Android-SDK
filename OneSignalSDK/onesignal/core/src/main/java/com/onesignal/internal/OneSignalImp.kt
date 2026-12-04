@@ -89,9 +89,9 @@ internal class OneSignalImp : IOneSignal,
                 _consentRequired == true
             }
         set(value) {
-            _consentRequired = value
-            if (isInitialized) {
-                configModel.consentRequired = value
+            synchronized(configLock) {
+                _consentRequired = value
+                if (configApplied) configModel.consentRequired = value
             }
         }
 
@@ -103,13 +103,9 @@ internal class OneSignalImp : IOneSignal,
                 _consentGiven == true
             }
         set(value) {
-            val oldValue = _consentGiven
-            _consentGiven = value
-            if (isInitialized) {
-                configModel.consentGiven = value
-                if (oldValue != value && value) {
-                    operationRepo.forceExecuteOperations()
-                }
+            synchronized(configLock) {
+                _consentGiven = value
+                if (configApplied) configModel.consentGiven = value
             }
         }
 
@@ -121,9 +117,9 @@ internal class OneSignalImp : IOneSignal,
                 _disableGMSMissingPrompt == true
             }
         set(value) {
-            _disableGMSMissingPrompt = value
-            if (isInitialized) {
-                configModel.disableGMSMissingPrompt = value
+            synchronized(configLock) {
+                _disableGMSMissingPrompt = value
+                if (configApplied) configModel.disableGMSMissingPrompt = value
             }
         }
 
@@ -199,9 +195,21 @@ internal class OneSignalImp : IOneSignal,
 
     // get the current config model, if there is one
     private val configModel: ConfigModel by lazy { services.getService<ConfigModelStore>().model }
+
+    // LoggerLifecycleManager reads _consentRequired, _consentGiven, and
+    // configApplied without configLock.
+    @Volatile
     private var _consentRequired: Boolean? = null
+
+    @Volatile
     private var _consentGiven: Boolean? = null
     private var _disableGMSMissingPrompt: Boolean? = null
+
+    // Guards the pre-init fields above and [configApplied], so a setter racing updateConfig is never lost.
+    private val configLock: Any = Any()
+
+    @Volatile
+    private var configApplied = false
     private val initLock: Any = Any()
     private val loginLogoutLock: Any = Any()
     private val applicationServiceLock: Any = Any()
@@ -257,8 +265,14 @@ internal class OneSignalImp : IOneSignal,
         // can be deferred until services have bootstrapped.
         val featureManagerProvider = { services.getService<IFeatureManager>() }
         observabilityManager =
-            LoggerLifecycleManager(context = context, featureManagerProvider = featureManagerProvider)
-                .also { it.initializeFromCachedConfig() }
+            LoggerLifecycleManager(
+                context = context,
+                featureManagerProvider = featureManagerProvider,
+                // Do not acquire configLock here. LoggerLifecycleManager calls these under its
+                // own lock while setters notify it under configLock.
+                consentRequired = { if (configApplied) configModel.consentRequired else _consentRequired },
+                consentGiven = { if (configApplied) configModel.consentGiven else _consentGiven },
+            ).also { it.initializeFromCachedConfig() }
         logStartupDiagnostics(context)
 
         PreferenceStoreFix.ensureNoObfuscatedPrefStore(context)
@@ -313,19 +327,13 @@ internal class OneSignalImp : IOneSignal,
         }
     }
 
+    // Copies values set before init into the model; setters write through from here on.
     private fun updateConfig() {
-        // if requires privacy consent was set prior to init, set it in the model now
-        if (_consentRequired != null) {
-            configModel.consentRequired = _consentRequired!!
-        }
-
-        // if privacy consent was set prior to init, set it in the model now
-        if (_consentGiven != null) {
-            configModel.consentGiven = _consentGiven!!
-        }
-
-        if (_disableGMSMissingPrompt != null) {
-            configModel.disableGMSMissingPrompt = _disableGMSMissingPrompt!!
+        synchronized(configLock) {
+            _consentRequired?.let { configModel.consentRequired = it }
+            _consentGiven?.let { configModel.consentGiven = it }
+            _disableGMSMissingPrompt?.let { configModel.disableGMSMissingPrompt = it }
+            configApplied = true
         }
     }
 
@@ -750,8 +758,7 @@ internal class OneSignalImp : IOneSignal,
 
     override suspend fun setConsentRequired(required: Boolean) =
         withContext(ioDispatcher) {
-            _consentRequired = required
-            configModel.consentRequired = required
+            consentRequired = required
         }
 
     override suspend fun getConsentGiven(): Boolean =
@@ -761,12 +768,7 @@ internal class OneSignalImp : IOneSignal,
 
     override suspend fun setConsentGiven(value: Boolean) =
         withContext(ioDispatcher) {
-            val oldValue = _consentGiven
-            _consentGiven = value
-            configModel.consentGiven = value
-            if (oldValue != value && value) {
-                operationRepo.forceExecuteOperations()
-            }
+            consentGiven = value
         }
 
     override suspend fun getDisableGMSMissingPrompt(): Boolean =

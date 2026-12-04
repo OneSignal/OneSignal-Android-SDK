@@ -197,6 +197,151 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
         fetchCount() shouldBe 2
     }
 
+    fun consentChange(
+        model: ConfigModel,
+        property: String,
+        oldValue: Boolean?,
+        newValue: Boolean?,
+    ) = com.onesignal.common.modeling.ModelChangedArgs(model, property, property, oldValue, newValue)
+
+    test("focus does not start polling while consent is required and not given") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+            }
+        val store = mockConfigStore(model)
+        val (backend, fetchCount) = mockBackend()
+        val app = foregroundedAppService(true, false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.start()
+        awaitIO()
+
+        fetchCount() shouldBe 0
+    }
+
+    test("a HYDRATE replace does not start polling while consent is required and not given") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+            }
+        val store = mockConfigStore(model)
+        val (backend, fetchCount) = mockBackend()
+        // onModelReplaced check: [true]. A loop, if one started, would poll once on [true, false].
+        val app = foregroundedAppService(true, true, false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.onModelReplaced(model, ModelChangeTags.HYDRATE)
+        awaitIO()
+
+        fetchCount() shouldBe 0
+    }
+
+    test("the poll loop stops when consent goes missing, and a grant starts it again") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+                consentGiven = true
+            }
+        val store = mockConfigStore(model)
+        val backend = mockk<IFeatureFlagsBackendService>()
+        var fetches = 0
+        coEvery { backend.fetchRemoteFeatureFlags(any()) } answers {
+            if (++fetches == 1) model.consentGiven = false
+            RemoteFeatureFlagsFetchOutcome.unavailable(reason = RemoteFeatureFlagsUnavailableReason.NON_SUCCESS_HTTP)
+        }
+        // start: [true] first poll, [true] second pass sees consent missing and stops.
+        // grant: [true] handler check + [true, false] one poll of the new loop.
+        val app = foregroundedAppService(true, true, true, true, false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.start()
+        awaitIO()
+        fetches shouldBe 1
+
+        model.consentGiven = true
+        service.onModelUpdated(consentChange(model, ConfigModel::consentGiven.name, false, true), ModelChangeTags.NORMAL)
+        awaitIO()
+
+        fetches shouldBe 2
+    }
+
+    test("a withdrawal stops polling at once, and a grant starts it again") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+                consentGiven = true
+            }
+        val store = mockConfigStore(model)
+        val (backend, fetchCount) = mockBackend()
+        // start: [true, false], withdrawal check: [true],
+        // grant check: [true], new loop: [true, false].
+        val app = foregroundedAppService(true, false, true, true, true, false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.start()
+        awaitIO()
+        fetchCount() shouldBe 1
+
+        model.consentGiven = false
+        service.onModelUpdated(consentChange(model, ConfigModel::consentGiven.name, true, false), ModelChangeTags.NORMAL)
+        awaitIO()
+        fetchCount() shouldBe 1
+
+        model.consentGiven = true
+        service.onModelUpdated(consentChange(model, ConfigModel::consentGiven.name, false, true), ModelChangeTags.NORMAL)
+        awaitIO()
+        fetchCount() shouldBe 2
+    }
+
+    test("dropping the consent requirement starts polling") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+            }
+        val store = mockConfigStore(model)
+        val (backend, fetchCount) = mockBackend()
+        // requirement dropped: [true] handler check + [true, false] one poll.
+        val app = foregroundedAppService(true, true, false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.start()
+        awaitIO()
+        fetchCount() shouldBe 0
+
+        model.consentRequired = false
+        service.onModelUpdated(consentChange(model, ConfigModel::consentRequired.name, true, false), ModelChangeTags.NORMAL)
+        awaitIO()
+
+        fetchCount() shouldBe 1
+    }
+
+    test("a grant while backgrounded does not start polling") {
+        val model =
+            ConfigModel().apply {
+                appId = "appId-1"
+                consentRequired = true
+            }
+        val store = mockConfigStore(model)
+        val (backend, fetchCount) = mockBackend()
+        val app = foregroundedAppService(false)
+
+        val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
+        service.start()
+        awaitIO()
+
+        model.consentGiven = true
+        service.onModelUpdated(consentChange(model, ConfigModel::consentGiven.name, null, true), ModelChangeTags.NORMAL)
+        awaitIO()
+
+        fetchCount() shouldBe 0
+    }
+
     test("onFocus / onUnfocused route through runOnSerialIO (SDK-4507)") {
         // SDK-4507: the lifecycle handlers run on the main thread via
         // ApplicationService.handleFocus -> applicationLifecycleNotifier.fire. The body of

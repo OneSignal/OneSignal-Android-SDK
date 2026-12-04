@@ -1221,6 +1221,143 @@ class InAppMessagesManagerTests : FunSpec({
             // Then - should not display
             coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
         }
+
+        context("Privacy Consent") {
+            fun consentChange(
+                property: String,
+                oldValue: Boolean?,
+                newValue: Boolean?,
+            ) = ModelChangedArgs(mocks.configModelStore.model, property, property, oldValue, newValue)
+
+            fun readyToFetch(
+                message: InAppMessage,
+                qualifies: () -> Boolean,
+            ) {
+                statefulInAppState(initiallyPaused = false)
+                every { mocks.userManager.onesignalId } returns "onesignal-id"
+                every { mocks.applicationService.isInForeground } returns true
+                every { mocks.pushSubscription.id } returns "subscription-id"
+                every { mocks.triggerController.evaluateMessageTriggers(message) } answers { qualifies() }
+                every { mocks.triggerController.isTriggerOnMessage(any(), any()) } returns false
+                every { mocks.triggerController.messageHasOnlyDynamicTriggers(any()) } returns false
+                coEvery { mocks.applicationService.waitUntilSystemConditionsAvailable() } returns true
+                coEvery { mocks.backend.listInAppMessages(any(), any(), any(), any()) } returns listOf(message)
+                coEvery { mocks.inAppDisplayer.displayMessage(any()) } returns true
+            }
+
+            test("messages are not fetched while consent is required and not given") {
+                readyToFetch(mocks.createInAppMessage()) { true }
+                mocks.configModelStore.model.consentRequired = true
+
+                mocks.inAppMessagesManager.onSessionStarted()
+                mocks.inAppMessagesManager.onModelReplaced(ConfigModel(), "tag")
+                awaitIO()
+
+                coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+                coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
+            }
+
+            test("a fetch skipped for consent does not delay the fetch that follows the grant") {
+                readyToFetch(mocks.createInAppMessage()) { false }
+                mocks.configModelStore.model.consentRequired = true
+                mocks.inAppMessagesManager.onSessionStarted()
+                awaitIO()
+                coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onSessionStarted()
+                awaitIO()
+
+                coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+            }
+
+            test("giving consent fetches messages without waiting for the next session") {
+                readyToFetch(mocks.createInAppMessage()) { false }
+                mocks.configModelStore.model.consentRequired = true
+
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, null, true), "tag")
+                awaitIO()
+
+                coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+            }
+
+            test("dropping the consent requirement fetches messages") {
+                readyToFetch(mocks.createInAppMessage()) { false }
+                mocks.configModelStore.model.consentRequired = true
+
+                mocks.configModelStore.model.consentRequired = false
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentRequired.name, true, false), "tag")
+                awaitIO()
+
+                coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+            }
+
+            test("consent changes that do not end a wait do not fetch") {
+                readyToFetch(mocks.createInAppMessage()) { false }
+
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, null, true), "tag")
+                mocks.configModelStore.model.consentRequired = true
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentRequired.name, null, true), "tag")
+                mocks.configModelStore.model.consentGiven = false
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, true, false), "tag")
+                awaitIO()
+
+                coVerify(exactly = 0) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+            }
+
+            test("a message that becomes ready while consent is missing waits, then shows after the grant") {
+                val message = mocks.createInAppMessage()
+                var qualifies = false
+                readyToFetch(message) { qualifies }
+                mocks.configModelStore.model.consentRequired = true
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onSessionStarted()
+                awaitIO()
+
+                mocks.configModelStore.model.consentGiven = false
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, true, false), "tag")
+                qualifies = true
+                mocks.inAppMessagesManager.onTriggerChanged("view")
+                awaitIO()
+
+                coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
+                mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe listOf(message)
+                mocks.getDismissedMessages(mocks.inAppMessagesManager) shouldBe emptySet()
+
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, false, true), "tag")
+                awaitIO()
+
+                coVerify(exactly = 1) { mocks.inAppDisplayer.displayMessage(message) }
+                coVerify(exactly = 1) { mocks.backend.listInAppMessages(any(), any(), any(), any()) }
+            }
+
+            test("a message held for consent is dropped at the grant when its triggers no longer hold") {
+                val message = mocks.createInAppMessage()
+                var qualifies = false
+                readyToFetch(message) { qualifies }
+                mocks.configModelStore.model.consentRequired = true
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onSessionStarted()
+                awaitIO()
+                mocks.configModelStore.model.consentGiven = false
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, true, false), "tag")
+                qualifies = true
+                mocks.inAppMessagesManager.onTriggerChanged("view")
+                awaitIO()
+                mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe listOf(message)
+
+                qualifies = false
+                mocks.configModelStore.model.consentGiven = true
+                mocks.inAppMessagesManager.onModelUpdated(consentChange(ConfigModel::consentGiven.name, false, true), "tag")
+                awaitIO()
+
+                coVerify(exactly = 0) { mocks.inAppDisplayer.displayMessage(any()) }
+                mocks.getMessageDisplayQueue(mocks.inAppMessagesManager) shouldBe emptyList()
+            }
+        }
     }
 
     context("Message Evaluation") {
@@ -1519,8 +1656,8 @@ class InAppMessagesManagerTests : FunSpec({
             every { mocks.userManager.onesignalId } returns "onesignal-id"
             every { mocks.applicationService.isInForeground } returns true
             every { mocks.pushSubscription.id } returns "subscription-id"
-            every { mocks.configModelStore.model.appId } returns "test-app-id"
-            every { mocks.configModelStore.model.fetchIAMMinInterval } returns 0L
+            mocks.configModelStore.model.appId = "test-app-id"
+            mocks.configModelStore.model.fetchIAMMinInterval = 0L
             every { mocks.triggerModelStore.get(any()) } returns null
             every { mocks.triggerModelStore.add(any()) } answers {}
 
@@ -1578,8 +1715,8 @@ class InAppMessagesManagerTests : FunSpec({
             coEvery { mockBackend.listInAppMessages(any(), any(), any(), any()) } returns listOf(mocks.createInAppMessage())
 
             every { mocks.pushSubscription.id } returns "test-sub-id"
-            every { mocks.configModelStore.model.appId } returns "test-app-id"
-            every { mocks.configModelStore.model.fetchIAMMinInterval } returns 0L
+            mocks.configModelStore.model.appId = "test-app-id"
+            mocks.configModelStore.model.fetchIAMMinInterval = 0L
             every { mocks.applicationService.isInForeground } returns true
 
             iamManager.start()

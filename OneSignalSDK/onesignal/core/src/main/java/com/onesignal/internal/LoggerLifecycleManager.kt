@@ -4,6 +4,7 @@ import android.content.Context
 import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
 import com.onesignal.common.modeling.ModelChangeTags
 import com.onesignal.common.modeling.ModelChangedArgs
+import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.features.IFeatureManager
@@ -15,6 +16,7 @@ import com.onesignal.debug.internal.logging.logger.android.AndroidLogAnrDetector
 import com.onesignal.debug.internal.logging.logger.android.AndroidLogCrashHandler
 import com.onesignal.debug.internal.logging.logger.android.AndroidLogger
 import com.onesignal.debug.internal.logging.logger.android.FileLogStore
+import com.onesignal.debug.internal.logging.logger.android.LoggerIdResolver
 import com.onesignal.debug.internal.logging.logger.android.OneSignalLogHttpSender
 import com.onesignal.debug.internal.logging.logger.android.createAndroidLoggerPlatformProvider
 import com.onesignal.logger.ILogAnrDetector
@@ -41,12 +43,18 @@ private fun createReporter(
 
 /**
  * Owns the observability pipeline (remote logging, crash capture, ANR detection) and reacts to
- * config changes. Beyond [context] and [featureManagerProvider], the parameters are test seams.
+ * config changes.
+ *
+ * [consentRequired] and [consentGiven] must return null until the SDK sets a value so cached
+ * config can stand in. We call them under [lock] and from sender threads, so they must not
+ * acquire a lock.
  */
 @Suppress("TooManyFunctions", "LongParameterList")
 internal class LoggerLifecycleManager(
     private val context: Context,
     private val featureManagerProvider: () -> IFeatureManager,
+    private val consentRequired: () -> Boolean?,
+    private val consentGiven: () -> Boolean?,
     private val platformProviderFactory: (Context, () -> IFeatureManager) -> ILoggerPlatformProvider =
         { ctx, fm -> createAndroidLoggerPlatformProvider(ctx, fm) },
     private val logger: ILogger = AndroidLogger(),
@@ -75,7 +83,9 @@ internal class LoggerLifecycleManager(
         platformProviderFactory(context, featureManagerProvider)
     }
 
-    private val httpSender = OneSignalLogHttpSender(logger) { platformProvider.isExporterLoggingEnabled }
+    private val idResolver = LoggerIdResolver(context)
+
+    private val httpSender = OneSignalLogHttpSender(logger, ::isConsentMissing) { platformProvider.isExporterLoggingEnabled }
 
     private val fileStore: ILogFileStore by lazy { fileStoreFactory(platformProvider.crashStoragePath) }
 
@@ -84,6 +94,7 @@ internal class LoggerLifecycleManager(
     private var remoteTelemetry: ILogTelemetryRemote? = null
     private var eventRecorder: IObservabilityEventRecorder? = null
     private var currentConfig: ObservabilityConfig? = null
+    private var requestedConfig: ObservabilityConfig? = null
 
     /** Level the live sink is actually filtering at, which is not always [currentConfig]'s level. */
     private var activeLogLevel: LogLevel? = null
@@ -97,8 +108,8 @@ internal class LoggerLifecycleManager(
         try {
             val cachedConfig = readCurrentCachedConfig()
             synchronized(lock) {
-                val action = ObservabilityConfigEvaluator.evaluate(old = currentConfig, new = cachedConfig)
-                applyAction(action, cachedConfig)
+                requestedConfig = cachedConfig
+                applyRequestedConfig()
             }
         } catch (t: Throwable) {
             Logging.warn("OneSignal: Failed to initialize logger module from cached config: ${t.message}", t)
@@ -149,16 +160,42 @@ internal class LoggerLifecycleManager(
                     logLevel = model.remoteLoggingParams.logLevel,
                 )
             synchronized(lock) {
-                val action = ObservabilityConfigEvaluator.evaluate(old = currentConfig, new = newConfig)
-                applyAction(action, newConfig)
+                requestedConfig = newConfig
+                applyRequestedConfig()
             }
         } catch (t: Throwable) {
             Logging.warn("OneSignal: Failed to refresh logger module from remote config: ${t.message}", t)
         }
     }
 
+    @Suppress("TooGenericExceptionCaught")
     override fun onModelUpdated(args: ModelChangedArgs, tag: String) {
-        // Only full model replacements (HYDRATE) matter here.
+        if (!ConfigModel.isConsentChange(args) || !ObservabilitySdkSupport.isSupported) return
+        // Apps can set consent on the main thread, and stopping telemetry can
+        // wait on an in-flight send.
+        suspendifyOnIO {
+            try {
+                synchronized(lock) { applyRequestedConfig() }
+            } catch (t: Throwable) {
+                Logging.warn("OneSignal: Failed to apply a privacy consent change to the logger module: ${t.message}", t)
+            }
+        }
+    }
+
+    private fun isConsentMissing(): Boolean =
+        (consentRequired() ?: idResolver.resolveConsentRequired()) == true &&
+            (consentGiven() ?: idResolver.resolveConsentGiven()) != true
+
+    // Caller must hold [lock].
+    private fun applyRequestedConfig() {
+        val requested = requestedConfig ?: return
+        val consentMissing = isConsentMissing()
+        if (consentMissing && requested.isEnabled) {
+            Logging.debug("OneSignal: logger module held back, privacy consent is required and not given")
+        }
+        val effective = if (consentMissing) ObservabilityConfig.DISABLED else requested
+        val action = ObservabilityConfigEvaluator.evaluate(old = currentConfig, new = effective)
+        applyAction(action, effective)
     }
 
     private fun readCurrentCachedConfig(): ObservabilityConfig {

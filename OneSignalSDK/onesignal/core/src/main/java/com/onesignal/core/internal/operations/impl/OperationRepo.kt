@@ -1,8 +1,11 @@
 package com.onesignal.core.internal.operations.impl
 
 import com.onesignal.common.IDManager
+import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
+import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
@@ -163,6 +166,7 @@ internal class OperationRepo(
         _identityVerificationService.setOnJwtConfigHydratedHandler { ivRequired ->
             onJwtConfigHydrated(ivRequired)
         }
+        _configModelStore.subscribe(consentChangeHandler)
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
             loadSavedOperations()
@@ -338,6 +342,27 @@ internal class OperationRepo(
             }
         }
     }
+
+    // Use wake(false), not forceExecuteOperations(), so retry backoffs and
+    // batching waits still hold.
+    private val consentChangeHandler =
+        object : ISingletonModelStoreChangeHandler<ConfigModel> {
+            override fun onModelReplaced(
+                model: ConfigModel,
+                tag: String,
+            ) {
+                // A HYDRATE releases the queue through onJwtConfigHydrated.
+            }
+
+            override fun onModelUpdated(
+                args: ModelChangedArgs,
+                tag: String,
+            ) {
+                if (_configModelStore.model.didConsentWaitEnd(args)) {
+                    waiter.wake(LoopWaiterMessage(false))
+                }
+            }
+        }
 
     override fun forceExecuteOperations() {
         val now = _time.elapsedRealtimeMillis
@@ -608,7 +633,8 @@ internal class OperationRepo(
         // "initialized" while `useIdentityVerification` is still UNKNOWN. Gating on UNKNOWN
         // directly is correct because the IV-aware backend ships alongside this SDK — every
         // successful HYDRATE will populate the field with REQUIRED or NOT_REQUIRED.
-        if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) {
+        val config = _configModelStore.model
+        if (config.useIdentityVerification == JwtRequirement.UNKNOWN || config.isAwaitingConsent) {
             return null
         }
 
