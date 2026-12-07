@@ -2,9 +2,14 @@ package com.onesignal.core.internal.operations
 
 import com.onesignal.core.internal.application.IApplicationLifecycleHandler
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.background.IBackgroundManager
 import com.onesignal.core.internal.device.IConnectivityMonitor
+import com.onesignal.core.internal.features.IFeatureManager
+import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.operations.impl.OperationRetryTrigger
+import com.onesignal.features.FeatureFlag
 import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -25,9 +30,21 @@ private class TriggerMocks {
         mockk<IConnectivityMonitor> {
             every { addOnlineHandler(capture(onOnline)) } just runs
         }
-    val operationRepo = mockk<IOperationRepo>(relaxed = true)
+    val operationRepo = mockk<OperationRepo>(relaxed = true)
+    val backgroundManager = mockk<IBackgroundManager>(relaxed = true)
+    val featureManager =
+        mockk<IFeatureManager> {
+            every { isEnabled(FeatureFlag.SDK_OPREPO_BACKGROUND_HOLD) } returns false
+        }
 
-    fun start() = OperationRetryTrigger(applicationService, connectivityMonitor, operationRepo).start()
+    fun start() =
+        OperationRetryTrigger(
+            applicationService,
+            connectivityMonitor,
+            operationRepo,
+            featureManager,
+            backgroundManager,
+        ).start()
 }
 
 class OperationRetryTriggerTests : FunSpec({
@@ -79,5 +96,29 @@ class OperationRetryTriggerTests : FunSpec({
         mocks.onOnline.captured()
 
         verify(exactly = 0) { mocks.operationRepo.forceExecuteOperations() }
+    }
+
+    test("start binds the live foreground state and the hold flag into the repo") {
+        val mocks = TriggerMocks()
+        val foreground = slot<() -> Boolean>()
+        val hold = slot<() -> Boolean>()
+        mocks.start()
+        verify { mocks.operationRepo.bindIsInForeground(capture(foreground)) }
+        verify { mocks.operationRepo.bindHoldBackgroundHttp(capture(hold)) }
+
+        mocks.isInForeground = false
+        foreground.captured() shouldBe false
+        hold.captured() shouldBe false
+    }
+
+    test("background schedule request binding asks BackgroundManager to schedule") {
+        val mocks = TriggerMocks()
+        val request = slot<() -> Unit>()
+        mocks.start()
+        verify { mocks.operationRepo.bindRequestBackgroundSchedule(capture(request)) }
+
+        request.captured()
+
+        verify(exactly = 1) { mocks.backgroundManager.requestBackgroundSchedule() }
     }
 })

@@ -2,6 +2,7 @@ package com.onesignal.session.internal.session
 
 import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.common.threading.runOnSerialIO
+import com.onesignal.core.internal.time.ITime
 import com.onesignal.mocks.IOMockHelper
 import com.onesignal.mocks.MockHelper
 import com.onesignal.session.internal.session.impl.SessionService
@@ -19,6 +20,13 @@ import io.mockk.unmockkStatic
 import io.mockk.verify
 import io.mockk.verifyOrder
 import kotlinx.coroutines.Job
+
+private fun advancingTime(now: () -> Long): ITime =
+    object : ITime {
+        override val currentTimeMillis: Long get() = now()
+        override val processUptimeMillis: Long get() = now()
+        override val elapsedRealtimeMillis: Long get() = now()
+    }
 
 // Mocks used by every test in this file
 private class Mocks {
@@ -165,6 +173,46 @@ class SessionServiceTests : FunSpec({
         // Then
         sessionModelStore.model.isValid shouldBe false
         verify(exactly = 1) { mocks.spyCallback.onSessionEnded(activeDuration) }
+    }
+
+    test("background run before the focus timeout keeps the session and reschedules for the remainder") {
+        // Given
+        var now = 100_000L
+        val time = advancingTime { now }
+        val configModelStore = MockHelper.configModelStore()
+        val sessionModelStore = MockHelper.sessionModelStore()
+        val sessionService = SessionService(MockHelper.applicationService(), configModelStore, sessionModelStore, time)
+        sessionModelStore.model.isValid = true
+        sessionService.bootstrap()
+        sessionService.start()
+        sessionService.onUnfocused()
+
+        // When: SyncJob fires early because an op is queued
+        now += 5_000L
+        sessionService.backgroundRun()
+
+        // Then
+        sessionModelStore.model.isValid shouldBe true
+        sessionService.scheduleBackgroundRunIn shouldBe 25_000L
+    }
+
+    test("background run after the focus timeout ends the session") {
+        // Given
+        var now = 100_000L
+        val time = advancingTime { now }
+        val sessionModelStore = MockHelper.sessionModelStore()
+        val sessionService = SessionService(MockHelper.applicationService(), MockHelper.configModelStore(), sessionModelStore, time)
+        sessionModelStore.model.isValid = true
+        sessionService.bootstrap()
+        sessionService.start()
+        sessionService.onUnfocused()
+
+        // When
+        now += 30_000L
+        sessionService.backgroundRun()
+
+        // Then
+        sessionModelStore.model.isValid shouldBe false
     }
 
     test("do not trigger onSessionEnd if session is not active") {
