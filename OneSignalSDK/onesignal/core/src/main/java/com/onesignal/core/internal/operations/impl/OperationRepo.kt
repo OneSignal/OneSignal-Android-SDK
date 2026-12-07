@@ -9,6 +9,7 @@ import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
+import com.onesignal.core.internal.operations.CachedLocalUser
 import com.onesignal.core.internal.operations.ExecutionResponse
 import com.onesignal.core.internal.operations.ExecutionResult
 import com.onesignal.core.internal.operations.GroupComparisonType
@@ -154,6 +155,26 @@ internal class OperationRepo(
 
     internal fun bindRequestBackgroundSchedule(request: () -> Unit) {
         this.requestBackgroundSchedule = request
+    }
+
+    // The user restored from disk at init, while its onesignalId was still local. Handed over by
+    // UserSwitcher.initUser before start() and used by the first loadSavedOperations.
+    @Volatile
+    private var cachedLocalUser: CachedLocalUser? = null
+    private val cachedLocalUserRepairRan = AtomicBoolean(false)
+
+    // The one switch for the cached user repair in loadSavedOperations. A constant for now. To put
+    // the repair behind a remote flag, bind the flag here before start(), because the switch is
+    // read once, while the saved operations load.
+    @Volatile
+    private var cachedLocalUserRepairEnabled: () -> Boolean = { CACHED_LOCAL_USER_REPAIR_ENABLED }
+
+    internal fun bindCachedLocalUserRepairEnabled(enabled: () -> Boolean) {
+        this.cachedLocalUserRepairEnabled = enabled
+    }
+
+    override fun setCachedLocalUser(user: CachedLocalUser) {
+        cachedLocalUser = user
     }
 
     private val initialized = CompletableDeferred<Unit>()
@@ -934,6 +955,9 @@ internal class OperationRepo(
      *       so always ensure this is call off the main thread.
      */
     internal fun loadSavedOperations(userAtStart: String? = null) {
+        // Whatever is queued before the load was enqueued in this process. The load puts the
+        // operations saved by earlier processes in front of it.
+        val enqueuedThisProcess = synchronized(queue) { queue.map { it.operation }.toSet() }
         _operationModelStore.loadOperations()
         for (operation in _operationModelStore.list().reversed()) {
             internalEnqueue(
@@ -943,8 +967,45 @@ internal class OperationRepo(
                 index = 0,
             )
         }
+        repairCachedLocalUserOnce(enqueuedThisProcess)
+        // After the repair, which can queue work for a user the app has logged out since init.
         pruneJwtsWithoutWork(userAtStart)
         initialized.complete(Unit)
+    }
+
+    /**
+     * Runs the cached user repair on the first load of the process, after the saved operations are
+     * queued and before any of them executes. A failure is logged and the queue starts as it was
+     * loaded. This scope has no exception handler, so a throw here would crash every cold start.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun repairCachedLocalUserOnce(enqueuedThisProcess: Set<Operation>) {
+        val firstLoad = cachedLocalUserRepairRan.compareAndSet(false, true)
+        val user = cachedLocalUser
+        cachedLocalUser = null
+        if (!firstLoad || user == null) return
+
+        val repaired =
+            try {
+                cachedLocalUserRepairEnabled() &&
+                    synchronized(queue) {
+                        repairCachedLocalUser(
+                            user,
+                            enqueuedThisProcess,
+                            _operationModelStore,
+                            _configModelStore.model.useIdentityVerification,
+                            enqueueIntoBucket,
+                        )
+                    }
+            } catch (e: Exception) {
+                Logging.error("OperationRepo: could not repair the cached user ${user.onesignalId}", e)
+                false
+            }
+        if (repaired) {
+            // The repair does not go through internalEnqueue, so wake the loop the way it does.
+            if (holdBackgroundHttp() && !isInForeground()) requestBackgroundSchedule()
+            waiter.wake(LoopWaiterMessage(false, 0))
+        }
     }
 
     // Only the current user and users with work can still sign a request. Runs before the queue
@@ -958,6 +1019,9 @@ internal class OperationRepo(
 
     companion object {
         private const val MIN_JITTER = 0.5
+
+        // On. See cachedLocalUserRepairEnabled.
+        private const val CACHED_LOCAL_USER_REPAIR_ENABLED = true
 
         // Keeps the shift from overflowing; the backoff is capped long before this.
         private const val MAX_BACKOFF_DOUBLINGS = 20
