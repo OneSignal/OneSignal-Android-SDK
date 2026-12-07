@@ -488,8 +488,9 @@ internal class OperationRepo(
     private suspend fun awaitExecutionAllowedIfNeeded(): Boolean {
         if (!isExecutionAllowed()) {
             if (!hasQueuedOperations() && !isDrainRequested()) return false
-            requestBackgroundSchedule()
             while (!isExecutionAllowed()) {
+                // Ask again on each wake. The first ask can be a no-op while IV or consent is unresolved.
+                requestBackgroundSchedule()
                 waiter.waitForWake()
             }
             // Ops enqueued while parked took the current bucket; open a new one so they run now.

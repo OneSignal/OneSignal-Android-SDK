@@ -1687,6 +1687,29 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
     }
 
+    test("resolving identity verification while parked asks for a SyncJob again") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.inForeground.set(false)
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.UNKNOWN
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        mocks.operationRepo.bindRequestBackgroundSchedule { requests.incrementAndGet() }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        // Enqueue and the park each ask once. Both see a null delay while IV is unresolved.
+        withTimeoutOrNull(1_000) { while (requests.get() < 2) delay(10) } shouldBe Unit
+        mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.NOT_REQUIRED
+        mocks.operationRepo.onJwtConfigHydrated(ivRequired = false)
+
+        withTimeoutOrNull(1_000) { while (requests.get() < 3) delay(10) } shouldBe Unit
+        mocks.operationRepo.scheduleBackgroundRunIn shouldBe 0L
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+    }
+
     test("scheduleBackgroundRunIn is null while privacy consent is missing") {
         val mocks = Mocks()
         mocks.holdBackgroundHttp.set(true)
@@ -1736,7 +1759,8 @@ class OperationRepoTests : FunSpec({
         gate.complete(Unit)
 
         withTimeoutOrNull(1_000) { while (requests.get() == 0) delay(10) } shouldBe Unit
-        requests.get() shouldBe 1
+        // A wake already queued when the loop parks asks again, so the count can be more than one.
+        requests.get() shouldBeGreaterThan 0
     }
 
     test("backgroundRun waits for an in-flight request after the drain times out") {
@@ -2043,9 +2067,10 @@ class OperationRepoTests : FunSpec({
         withTimeoutOrNull(1_000) { while (requests.get() < 2) delay(10) } shouldBe Unit
         operationRepo.scheduleBackgroundRunIn.shouldBeNull()
 
+        val parked = requests.get()
         configModelStore.model.consentGiven = true
 
-        requests.get() shouldBe 3
+        withTimeoutOrNull(1_000) { while (requests.get() == parked) delay(10) } shouldBe Unit
         operationRepo.scheduleBackgroundRunIn shouldBe 0L
         coVerify(exactly = 0) { executor.execute(any()) }
     }
