@@ -1027,6 +1027,42 @@ class LoggerIdResolverTest : FunSpec({
         result shouldBe "InstallId-NotFound"
     }
 
+    test("resolveConsentRequired and resolveConsentGiven return the cached values") {
+        writeAndVerifyConfigData(
+            JSONArray().put(
+                JSONObject()
+                    .put(ConfigModel::consentRequired.name, true)
+                    .put(ConfigModel::consentGiven.name, false),
+            ),
+        )
+
+        val resolver = LoggerIdResolver(appContext!!)
+        resolver.resolveConsentRequired() shouldBe true
+        resolver.resolveConsentGiven() shouldBe false
+    }
+
+    test("resolveConsentRequired and resolveConsentGiven return null for values the cache never stored") {
+        writeAndVerifyConfigData(JSONArray().put(JSONObject().put(ConfigModel::appId.name, "test-app-id")))
+
+        val resolver = LoggerIdResolver(appContext!!)
+        resolver.resolveConsentRequired() shouldBe null
+        resolver.resolveConsentGiven() shouldBe null
+    }
+
+    test("resolveConsentRequired and resolveConsentGiven return null when no config exists") {
+        val resolver = LoggerIdResolver(appContext!!)
+        resolver.resolveConsentRequired() shouldBe null
+        resolver.resolveConsentGiven() shouldBe null
+    }
+
+    test("resolveConsentRequired returns null when the cached value is not a boolean") {
+        writeAndVerifyConfigData(
+            JSONArray().put(JSONObject().put(ConfigModel::consentRequired.name, "not-a-boolean")),
+        )
+
+        LoggerIdResolver(appContext!!).resolveConsentRequired() shouldBe null
+    }
+
     // ===== Caching Tests =====
 
     test("cachedConfigModel is reused across multiple resolve calls") {

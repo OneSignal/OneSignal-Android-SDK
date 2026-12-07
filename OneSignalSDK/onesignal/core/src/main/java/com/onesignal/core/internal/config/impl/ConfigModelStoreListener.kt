@@ -14,6 +14,7 @@ import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.subscriptions.ISubscriptionManager
 import kotlinx.coroutines.delay
 import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * This is responsible for refreshing the parameters of the current OneSignal appId, whenever
@@ -21,12 +22,23 @@ import java.net.HttpURLConnection
  *
  * 1. The SDK has been started and an appId first assigned.
  * 2. The SDK has had it's appId changed.
+ * 3. Privacy consent has been given, or is no longer required, after a start that had to skip it.
+ *
+ * Nothing is fetched while privacy consent is required and not given.
  */
 internal class ConfigModelStoreListener(
     private val _configModelStore: ConfigModelStore,
     private val _paramsBackendService: IParamsBackendService,
     private val _subscriptionManager: ISubscriptionManager,
 ) : IStartableService, ISingletonModelStoreChangeHandler<ConfigModel> {
+    /**
+     * Test-only override kept out of the constructor so the IoC resolver sees
+     * only service parameters.
+     */
+    internal var retryDelay: suspend (Long) -> Unit = { delay(it) }
+
+    private val fetchGeneration = AtomicInteger()
+
     override fun start() {
         _configModelStore.subscribe(this)
         fetchParams()
@@ -36,7 +48,7 @@ internal class ConfigModelStoreListener(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (args.property != ConfigModel::appId.name) {
+        if (args.property != ConfigModel::appId.name && !_configModelStore.model.didConsentWaitEnd(args)) {
             return
         }
 
@@ -61,12 +73,24 @@ internal class ConfigModelStoreListener(
             return
         }
 
+        if (_configModelStore.model.isAwaitingConsent) {
+            Logging.debug("ConfigModelListener: not fetching parameters, privacy consent is required and not given")
+            return
+        }
+
+        val generation = fetchGeneration.incrementAndGet()
+
         suspendifyOnIO {
             Logging.debug("ConfigModelListener: fetching parameters for appId: $appId")
 
             var androidParamsRetries = 0
             var success = false
             do {
+                if (isRetryOver(generation)) {
+                    Logging.debug("ConfigModelListener: no longer fetching parameters for appId: $appId")
+                    return@suspendifyOnIO
+                }
+
                 try {
                     val params = _paramsBackendService.fetchParams(appId, _subscriptionManager.subscriptions.push.id.ifEmpty { null })
 
@@ -95,7 +119,6 @@ internal class ConfigModelStoreListener(
                     params.disableGMSMissingPrompt?.let { config.disableGMSMissingPrompt = it }
                     params.unsubscribeWhenNotificationsDisabled?.let { config.unsubscribeWhenNotificationsDisabled = it }
                     params.locationShared?.let { config.locationShared = it }
-                    params.requiresUserPrivacyConsent?.let { config.consentRequired = it }
                     params.opRepoExecutionInterval?.let { config.opRepoExecutionInterval = it }
                     params.influenceParams.notificationLimit?.let { config.influenceParams.notificationLimit = it }
                     params.influenceParams.indirectNotificationAttributionWindow?.let { config.influenceParams.indirectNotificationAttributionWindow = it }
@@ -115,6 +138,18 @@ internal class ConfigModelStoreListener(
                     config.sdkRemoteFeatureFlags = _configModelStore.model.sdkRemoteFeatureFlags
                     config.sdkRemoteFeatureFlagMetadata = _configModelStore.model.sdkRemoteFeatureFlagMetadata
 
+                    // Same for consent, which an app can set from any thread. A setter can still
+                    // land between here and replace().
+                    config.consentRequired = params.requiresUserPrivacyConsent ?: _configModelStore.model.consentRequired
+                    config.consentGiven = _configModelStore.model.consentGiven
+
+                    // The request can outlast a withdrawal or a newer fetch. A hydrate marks the
+                    // config as fetched, which starts push token registration.
+                    if (isRetryOver(generation)) {
+                        Logging.debug("ConfigModelListener: dropping a stale parameters response for appId: $appId")
+                        return@suspendifyOnIO
+                    }
+
                     _configModelStore.replace(config, ModelChangeTags.HYDRATE)
                     success = true
                 } catch (ex: BackendException) {
@@ -129,13 +164,16 @@ internal class ConfigModelStoreListener(
 
                         Logging.info("Failed to get Android parameters, trying again in " + sleepTime / 1000 + " seconds.")
 
-                        delay(sleepTime.toLong())
+                        retryDelay(sleepTime.toLong())
                         androidParamsRetries++
                     }
                 }
             } while (!success)
         }
     }
+
+    /** Stops superseded retries if consent is withdrawn and granted again during one backoff. */
+    private fun isRetryOver(generation: Int): Boolean = _configModelStore.model.isAwaitingConsent || generation != fetchGeneration.get()
 
     companion object {
         private const val INCREASE_BETWEEN_RETRIES = 10000

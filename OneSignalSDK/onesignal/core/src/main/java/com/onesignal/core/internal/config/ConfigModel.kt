@@ -1,6 +1,7 @@
 package com.onesignal.core.internal.config
 
 import com.onesignal.common.modeling.Model
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.http.OneSignalService.ONESIGNAL_API_BASE_URL
 import com.onesignal.user.internal.jwt.JwtRequirement
 import org.json.JSONArray
@@ -60,6 +61,21 @@ class ConfigModel : Model() {
         set(value) {
             setOptBooleanProperty(::consentGiven.name, value)
         }
+
+    val isAwaitingConsent: Boolean
+        get() = awaitsConsent(consentRequired, consentGiven)
+
+    /**
+     * True only for the consent change that ends a wait. `consentGiven = true` in an app
+     * that never required consent ends no wait, so it returns false.
+     */
+    fun didConsentWaitEnd(args: ModelChangedArgs): Boolean {
+        if (!isConsentChange(args)) return false
+        // Model changes one property per event, so the other property still holds its old value.
+        val oldRequired = if (args.path == ::consentRequired.name) args.oldValue as? Boolean else consentRequired
+        val oldGiven = if (args.path == ::consentGiven.name) args.oldValue as? Boolean else consentGiven
+        return awaitsConsent(oldRequired, oldGiven) && !isAwaitingConsent
+    }
 
     /**
      * Whether location is shared.
@@ -415,6 +431,18 @@ class ConfigModel : Model() {
 
     companion object {
         const val DEFAULT_TIMEOUT_MS = 60_000L
+
+        /**
+         * Compares [ModelChangedArgs.path] so a nested model property with the same
+         * name does not match.
+         */
+        fun isConsentChange(args: ModelChangedArgs): Boolean =
+            args.path == ConfigModel::consentRequired.name || args.path == ConfigModel::consentGiven.name
+
+        private fun awaitsConsent(
+            required: Boolean?,
+            given: Boolean?,
+        ): Boolean = required == true && given != true
     }
 }
 

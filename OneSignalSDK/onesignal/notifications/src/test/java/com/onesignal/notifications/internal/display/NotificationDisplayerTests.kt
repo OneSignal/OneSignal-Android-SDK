@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
+import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.AndroidMockHelper
@@ -50,14 +51,18 @@ class NotificationDisplayerTests : FunSpec({
 
     suspend fun display(
         isRestoring: Boolean,
+        backgroundImageUrl: String? = null,
+        configure: (ConfigModel) -> Unit = {},
         extender: NotificationCompat.Extender?,
     ): NotificationGenerationJob {
         val applicationService = AndroidMockHelper.applicationService()
+        val configModelStore = MockHelper.configModelStore(configure)
         val payload =
             JSONObject()
                 .put("alert", "test message")
                 .put("title", "test title")
                 .put("custom", JSONObject().put("i", "UUID1"))
+        backgroundImageUrl?.let { payload.put("bg_img", JSONObject().put("img", it).toString()) }
 
         val job = NotificationGenerationJob(payload, MockHelper.time(1111))
         job.isRestoring = isRestoring
@@ -72,7 +77,9 @@ class NotificationDisplayerTests : FunSpec({
                     NotificationDisplayBuilder(
                         applicationService,
                         NotificationChannelManager(applicationService, MockHelper.languageContext()),
+                        configModelStore,
                     ),
+                    configModelStore,
                 ),
             )
         // displayNotification refuses to post from the main thread, which is where Robolectric runs.
@@ -131,5 +138,45 @@ class NotificationDisplayerTests : FunSpec({
         // SummaryNotificationDisplayer compares these two on API 21-23, so they must stay separate.
         job.overriddenSound shouldBe extenderSound
         job.orgSound shouldNotBe extenderSound
+    }
+
+    test("the background image is downloaded when consent is not required") {
+        RecordingImageServer().use { server ->
+            display(isRestoring = false, backgroundImageUrl = server.url("bg.png"), extender = null)
+
+            server.requests shouldBe listOf("GET /bg.png HTTP/1.1")
+        }
+    }
+
+    test("the background image is not downloaded while consent is required and not given, and the notification is still posted") {
+        RecordingImageServer().use { server ->
+            val before = shadowOf(notificationManager()).allNotifications.size
+
+            display(
+                isRestoring = false,
+                backgroundImageUrl = server.url("bg.png"),
+                configure = { it.consentRequired = true },
+                extender = null,
+            )
+
+            server.requests shouldBe emptyList()
+            shadowOf(notificationManager()).allNotifications.size shouldBe before + 1
+        }
+    }
+
+    test("the background image is downloaded again once consent is given") {
+        RecordingImageServer().use { server ->
+            display(
+                isRestoring = false,
+                backgroundImageUrl = server.url("bg.png"),
+                configure = {
+                    it.consentRequired = true
+                    it.consentGiven = true
+                },
+                extender = null,
+            )
+
+            server.requests shouldBe listOf("GET /bg.png HTTP/1.1")
+        }
     }
 })

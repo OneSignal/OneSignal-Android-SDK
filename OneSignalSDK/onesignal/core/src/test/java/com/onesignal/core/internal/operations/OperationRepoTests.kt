@@ -3,6 +3,7 @@ package com.onesignal.core.internal.operations
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.common.threading.Waiter
 import com.onesignal.common.threading.WaiterWithValue
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.operations.impl.OperationModelStore
 import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.operations.impl.OperationRepo.OperationQueueItem
@@ -50,14 +51,15 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Mocks used by every test in this file
-private class Mocks {
-    val configModelStore =
+private class Mocks(
+    val configModelStore: ConfigModelStore =
         MockHelper.configModelStore {
             // Default to "post-HYDRATE" so the pre-HYDRATE deferral doesn't hold up
             // tests that aren't exercising that path.
             it.isInitializedWithRemote = true
             it.useIdentityVerification = JwtRequirement.NOT_REQUIRED
-        }
+        },
+) {
 
     val operationModelStore: OperationModelStore =
         run {
@@ -1685,6 +1687,15 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
     }
 
+    test("scheduleBackgroundRunIn is null while privacy consent is missing") {
+        val mocks = Mocks()
+        mocks.holdBackgroundHttp.set(true)
+        mocks.configModelStore.model.consentRequired = true
+        mocks.operationRepo.enqueue(mockOperation())
+        mocks.waitForInternalEnqueue()
+        mocks.operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+    }
+
     test("background enqueue with hold on asks BackgroundManager to schedule a SyncJob") {
         val mocks = Mocks()
         mocks.holdBackgroundHttp.set(true)
@@ -1860,6 +1871,184 @@ class OperationRepoTests : FunSpec({
         coVerify(exactly = 1) { mocks.executor.execute(any()) }
         mocks.operationRepo.queue.size shouldBe 0
     }
+
+    test("nothing executes while consent is required and not given") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.consentRequired = true
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(200)
+
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 1
+        verify(exactly = 1) { mocks.operationModelStore.add(any()) }
+        verify(exactly = 0) { mocks.operationModelStore.remove(any()) }
+    }
+
+    test("the loop waits instead of spinning while consent is missing") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.consentRequired = true
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        // Real delay proves the loop stays suspended instead of spinning.
+        delay(500)
+
+        verify(exactly = 1) { mocks.operationRepo.getNextOps(withArg { Any() }) }
+    }
+
+    test("a force sends nothing while consent is missing") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.consentRequired = true
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(100)
+        mocks.operationRepo.forceExecuteOperations()
+        delay(200)
+
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 1
+    }
+
+    test("a consent withdrawal parks the operations enqueued after it") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.consentRequired = true
+        mocks.configModelStore.model.consentGiven = true
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueueAndWait(mockOperation()) shouldBe true
+
+        mocks.configModelStore.model.consentGiven = false
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(200)
+
+        coVerify(exactly = 1) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 1
+    }
+
+    test("giving consent sends the parked queue without a force") {
+        val mocks = Mocks(realConfigModelStore { it.consentRequired = true })
+        val operation = mockOperation()
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(operation)
+        delay(200)
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+
+        mocks.configModelStore.model.consentGiven = true
+
+        coVerify(timeout = 1_000, exactly = 1) { mocks.executor.execute(listOf(operation)) }
+        verify(exactly = 0) { mocks.operationRepo.forceExecuteOperations() }
+    }
+
+    test("dropping the consent requirement sends the parked queue") {
+        val mocks = Mocks(realConfigModelStore { it.consentRequired = true })
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(200)
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+
+        mocks.configModelStore.model.consentRequired = false
+
+        coVerify(timeout = 1_000, exactly = 1) { mocks.executor.execute(any()) }
+    }
+
+    test("giving consent does not end a retry backoff") {
+        val mocks = Mocks(realConfigModelStore { it.consentRequired = true })
+        val opRepo = mocks.operationRepo
+        val backedOff = OperationQueueItem(mockOperation(), bucket = 0).apply { retryAt = Long.MAX_VALUE }
+        opRepo.queue.add(backedOff)
+        opRepo.start()
+
+        mocks.configModelStore.model.consentGiven = true
+        delay(200)
+
+        backedOff.retryAt shouldBe Long.MAX_VALUE
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+    }
+
+    test("on a fresh install the queue waits for the hydrate after consent") {
+        val mocks =
+            Mocks(
+                realConfigModelStore {
+                    it.consentRequired = true
+                    it.isInitializedWithRemote = false
+                    it.useIdentityVerification = JwtRequirement.UNKNOWN
+                },
+            )
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(100)
+
+        mocks.configModelStore.model.consentGiven = true
+        delay(200)
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.NOT_REQUIRED
+        mocks.operationRepo.onJwtConfigHydrated(ivRequired = false)
+
+        coVerify(timeout = 1_000, exactly = 1) { mocks.executor.execute(any()) }
+    }
+
+    test("a hydrate that lands while consent is missing releases nothing") {
+        val mocks = Mocks()
+        mocks.configModelStore.model.consentRequired = true
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation())
+        delay(100)
+        mocks.operationRepo.onJwtConfigHydrated(ivRequired = false)
+        delay(200)
+
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
+        mocks.operationRepo.queue.size shouldBe 1
+    }
+
+    test("giving consent while backgrounded asks for a SyncJob") {
+        // Mocks spies the repo, so the consent handler reads the unbound hold and foreground lambdas.
+        val configModelStore = realConfigModelStore { it.consentRequired = true }
+        val executor =
+            mockk<IOperationExecutor>().also {
+                every { it.operations } returns listOf("DUMMY_OPERATION")
+                coEvery { it.execute(any()) } returns ExecutionResponse(ExecutionResult.SUCCESS)
+            }
+        val operationModelStore =
+            mockk<OperationModelStore>().also {
+                every { it.loadOperations() } just runs
+                every { it.list() } returns emptyList()
+                every { it.add(any()) } just runs
+                every { it.remove(any()) } just runs
+            }
+        val operationRepo =
+            OperationRepo(
+                listOf(executor),
+                operationModelStore,
+                configModelStore,
+                MockHelper.systemTime(),
+                getNewRecordState(configModelStore),
+                JwtTokenStore(MockPreferencesService()),
+                CoreInternalMocks.identityVerificationService(),
+            )
+        operationRepo.bindHoldBackgroundHttp { true }
+        operationRepo.bindIsInForeground { false }
+        val requests = java.util.concurrent.atomic.AtomicInteger(0)
+        operationRepo.bindRequestBackgroundSchedule { requests.incrementAndGet() }
+
+        operationRepo.start()
+        operationRepo.enqueue(mockOperation())
+        withTimeoutOrNull(1_000) { while (requests.get() < 2) delay(10) } shouldBe Unit
+        operationRepo.scheduleBackgroundRunIn.shouldBeNull()
+
+        configModelStore.model.consentGiven = true
+
+        requests.get() shouldBe 3
+        operationRepo.scheduleBackgroundRunIn shouldBe 0L
+        coVerify(exactly = 0) { executor.execute(any()) }
+    }
 }) {
     companion object {
         private fun mockOperation(
@@ -1909,6 +2098,22 @@ class OperationRepoTests : FunSpec({
         }
     }
 }
+
+/**
+ * Uses a real [ConfigModelStore] because [MockHelper.configModelStore] does not
+ * fire change events.
+ */
+private fun realConfigModelStore(configure: (com.onesignal.core.internal.config.ConfigModel) -> Unit): ConfigModelStore =
+    ConfigModelStore(MockPreferencesService()).also {
+        it.model.opRepoExecutionInterval = 1
+        it.model.opRepoPostWakeDelay = 1
+        it.model.opRepoPostCreateDelay = 1
+        it.model.opRepoPostCreateRetryUpTo = 1
+        it.model.opRepoBaseFailRetryBackoff = 1
+        it.model.isInitializedWithRemote = true
+        it.model.useIdentityVerification = JwtRequirement.NOT_REQUIRED
+        configure(it.model)
+    }
 
 private fun Mocks.waitForInternalEnqueue() {
     verify(timeout = 100) {

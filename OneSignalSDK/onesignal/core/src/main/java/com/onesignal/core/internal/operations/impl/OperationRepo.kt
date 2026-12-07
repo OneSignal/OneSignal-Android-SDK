@@ -1,9 +1,12 @@
 package com.onesignal.core.internal.operations.impl
 
 import com.onesignal.common.IDManager
+import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.common.threading.WaiterWithValue
 import com.onesignal.common.threading.suspendifyOnIO
 import com.onesignal.core.internal.background.IBackgroundService
+import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
 import com.onesignal.core.internal.operations.ExecutionResponse
@@ -166,8 +169,9 @@ internal class OperationRepo(
     override val scheduleBackgroundRunIn: Long?
         get() {
             if (!holdBackgroundHttp() || paused) return null
-            // getNextOps returns nothing until identity verification resolves, so a run would be a no-op.
-            if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) return null
+            val config = _configModelStore.model
+            // getNextOps returns nothing until IV resolves and consent is settled, so a run would be a no-op.
+            if (config.useIdentityVerification == JwtRequirement.UNKNOWN || config.isAwaitingConsent) return null
             val now = _time.elapsedRealtimeMillis
             val newCodePathsRun = _identityVerificationService.newCodePathsRun
             val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
@@ -266,6 +270,7 @@ internal class OperationRepo(
         _identityVerificationService.setOnJwtConfigHydratedHandler { ivRequired ->
             onJwtConfigHydrated(ivRequired)
         }
+        _configModelStore.subscribe(consentChangeHandler)
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
             loadSavedOperations()
@@ -502,6 +507,31 @@ internal class OperationRepo(
             }
         waiter?.complete(Unit)
     }
+
+    // Use wake(false), not forceExecuteOperations(), so retry backoffs and
+    // batching waits still hold.
+    private val consentChangeHandler =
+        object : ISingletonModelStoreChangeHandler<ConfigModel> {
+            override fun onModelReplaced(
+                model: ConfigModel,
+                tag: String,
+            ) {
+                // A HYDRATE releases the queue through onJwtConfigHydrated.
+            }
+
+            override fun onModelUpdated(
+                args: ModelChangedArgs,
+                tag: String,
+            ) {
+                if (_configModelStore.model.didConsentWaitEnd(args)) {
+                    waiter.wake(LoopWaiterMessage(false))
+                    // A consent wake does not schedule a SyncJob. Backgrounded work stays parked without one.
+                    if (holdBackgroundHttp() && !isInForeground() && hasQueuedOperations()) {
+                        requestBackgroundSchedule()
+                    }
+                }
+            }
+        }
 
     override fun forceExecuteOperations() {
         val now = _time.elapsedRealtimeMillis
@@ -772,7 +802,8 @@ internal class OperationRepo(
         // "initialized" while `useIdentityVerification` is still UNKNOWN. Gating on UNKNOWN
         // directly is correct because the IV-aware backend ships alongside this SDK — every
         // successful HYDRATE will populate the field with REQUIRED or NOT_REQUIRED.
-        if (_configModelStore.model.useIdentityVerification == JwtRequirement.UNKNOWN) {
+        val config = _configModelStore.model
+        if (config.useIdentityVerification == JwtRequirement.UNKNOWN || config.isAwaitingConsent) {
             return null
         }
 

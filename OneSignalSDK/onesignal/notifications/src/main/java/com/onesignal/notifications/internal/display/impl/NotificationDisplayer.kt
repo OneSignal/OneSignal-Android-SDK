@@ -18,6 +18,7 @@ import com.onesignal.common.AndroidUtils
 import com.onesignal.common.exceptions.MainThreadException
 import com.onesignal.common.safeString
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.notifications.R
 import com.onesignal.notifications.internal.common.NotificationConstants
@@ -39,6 +40,7 @@ internal class NotificationDisplayer(
     private val _notificationLimitManager: INotificationLimitManager,
     private val _summaryNotificationDisplayer: ISummaryNotificationDisplayer,
     private val _notificationDisplayBuilder: INotificationDisplayBuilder,
+    private val _configModelStore: ConfigModelStore,
 ) : INotificationDisplayer {
     private val contextResources: Resources?
         get() = _applicationService.appContext.resources
@@ -370,12 +372,16 @@ internal class NotificationDisplayer(
     }
 
     private fun getBitmapFromURL(location: String): Bitmap? {
-        try {
-            return BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
+        if (_configModelStore.model.isAwaitingConsent) {
+            Logging.debug("Notification background image not downloaded, privacy consent is required and not given")
+            return null
+        }
+        return try {
+            BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
         } catch (t: Throwable) {
             Logging.warn("Could not download image!", t)
+            null
         }
-        return null
     }
 
     private fun getBitmap(name: String?): Bitmap? {

@@ -11,9 +11,14 @@ import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys
 import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.core.internal.startup.IStartableService
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_ATTEMPTED
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_BLOCKED_BY_CONSENT
 import com.onesignal.debug.internal.logging.logger.android.getCrashStoragePath
+import com.onesignal.debug.internal.logging.logger.android.unreachableLogRequest
+import com.onesignal.logger.ILogHttpSender
 import com.onesignal.logger.ILogTelemetryRemote
 import com.onesignal.logger.LoggerFactory
+import com.onesignal.mocks.MockHelper
 import io.kotest.assertions.nondeterministic.eventually
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -85,7 +90,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
 
         wrapper.shouldBeInstanceOf<IStartableService>()
     }
@@ -100,7 +105,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
 
         runBlocking { wrapper.start() }
     }
@@ -115,7 +120,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
 
         runBlocking { wrapper.start() }
     }
@@ -124,7 +129,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
 
         runBlocking {
             wrapper.start()
@@ -136,7 +141,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
 
         wrapper shouldNotBe null
     }
@@ -157,7 +162,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager())
+        val wrapper = OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore())
         runBlocking { wrapper.start() }
 
         eventually(10.seconds) { legacyRecord.exists() shouldBe false }
@@ -177,7 +182,7 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager()).start()
+        OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore()).start()
 
         runBlocking { withTimeout(DISABLED_SHUTDOWN_TIMEOUT_MS) { shutdown.await() } }
     }
@@ -192,10 +197,30 @@ class OneSignalCrashUploaderWrapperTest : FunSpec({
         val mockApplicationService = mockk<IApplicationService>(relaxed = true)
         every { mockApplicationService.appContext } returns appContext
 
-        OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager()).start()
+        OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), MockHelper.configModelStore()).start()
 
         // The enabled pass sends, waits out minFileAgeForReadMillis, then sends again.
         runBlocking { withTimeout(ENABLED_SHUTDOWN_TIMEOUT_MS) { shutdown.await() } }
+    }
+
+    test("the upload pass sends nothing while privacy consent is missing") {
+        val configModelStore = MockHelper.configModelStore { it.consentRequired = true }
+        val built = CompletableDeferred<ILogHttpSender>()
+        mockkObject(LoggerFactory)
+        every { LoggerFactory.createRemoteTelemetry(any(), any()) } answers {
+            built.complete(secondArg())
+            callOriginal()
+        }
+        val mockApplicationService = mockk<IApplicationService>(relaxed = true)
+        every { mockApplicationService.appContext } returns appContext
+
+        OneSignalCrashUploaderWrapper(mockApplicationService, mockFeatureManager(), configModelStore).start()
+        val sender = withTimeout(DISABLED_SHUTDOWN_TIMEOUT_MS) { built.await() }
+
+        sender.send(unreachableLogRequest()).statusCode shouldBe LOG_SEND_BLOCKED_BY_CONSENT
+
+        configModelStore.model.consentGiven = true
+        sender.send(unreachableLogRequest()).statusCode shouldBe LOG_SEND_ATTEMPTED
     }
 })
 

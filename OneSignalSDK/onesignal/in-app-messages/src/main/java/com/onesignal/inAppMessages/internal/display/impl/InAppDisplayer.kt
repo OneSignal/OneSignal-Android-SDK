@@ -55,12 +55,16 @@ internal class InAppDisplayer(
                 InAppHelper.variantIdForMessage(message, _languageContext),
             )
 
-        if (response.content != null) {
+        // The HTML fetch can outlast a consent withdrawal, and a WebView loads the message's
+        // assets through Chromium, where no consent check runs.
+        val consentMissing = _configModelStore.model.isAwaitingConsent
+
+        if (response.content != null && !consentMissing) {
             message.displayDuration = response.content!!.displayDuration!!
             _influenceManager.onInAppMessageDisplayed(message.messageId)
             return showMessageContent(message, response.content!!)
         } else {
-            return if (response.shouldRetry) {
+            return if (response.shouldRetry || consentMissing) {
                 // Retry displaying the same IAM
                 // Using the queueMessageForDisplay method follows safety checks to prevent issues
                 // like having 2 IAMs showing at once or duplicate IAMs in the queue
@@ -75,7 +79,7 @@ internal class InAppDisplayer(
         val message = InAppMessage(true, _time)
         val content = _backend.getIAMPreviewData(_configModelStore.model.appId, previewUUID)
 
-        if (content == null) {
+        if (content == null || _configModelStore.model.isAwaitingConsent) {
             return false
         }
         message.displayDuration = content.displayDuration!!

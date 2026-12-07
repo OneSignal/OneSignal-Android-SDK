@@ -195,22 +195,28 @@ internal class InAppMessagesManager(
             // transition; a redundant `paused = false` should not mutate the queue.
             if (wasPaused && !value) {
                 suspendifyOnDefault {
-                    // Messages queued while paused are parked in the display queue. Unpausing
-                    // should only resume delivery for messages that are still eligible, so drop
-                    // entries whose triggers no longer evaluate true, whose end time has passed,
-                    // or that were dismissed, before re-evaluating and draining the queue.
-                    messageDisplayQueueMutex.withLock {
-                        messageDisplayQueue.removeAll {
-                            !_triggerController.evaluateMessageTriggers(it) ||
-                                it.isFinished ||
-                                dismissedMessages.contains(it.messageId)
-                        }
-                    }
-                    evaluateInAppMessages()
-                    attemptToShowInAppMessage()
+                    resumeDisplayQueue()
                 }
             }
         }
+
+    /**
+     * Messages queued while display was held back, by [paused] or by missing privacy consent, are
+     * parked in the display queue. Resuming should only deliver messages that are still eligible,
+     * so drop entries whose triggers no longer evaluate true, whose end time has passed, or that
+     * were dismissed, before re-evaluating and draining the queue.
+     */
+    private suspend fun resumeDisplayQueue() {
+        messageDisplayQueueMutex.withLock {
+            messageDisplayQueue.removeAll {
+                !_triggerController.evaluateMessageTriggers(it) ||
+                    it.isFinished ||
+                    dismissedMessages.contains(it.messageId)
+            }
+        }
+        evaluateInAppMessages()
+        attemptToShowInAppMessage()
+    }
 
     override fun start() {
         val tempDismissedSet = _prefs.dismissedMessagesId
@@ -272,6 +278,14 @@ internal class InAppMessagesManager(
         args: ModelChangedArgs,
         tag: String,
     ) {
+        if (_configModelStore.model.didConsentWaitEnd(args)) {
+            suspendifyOnDefault {
+                resumeDisplayQueue()
+            }
+            fetchMessagesWhenConditionIsMet()
+            return
+        }
+
         if (args.property != ConfigModel::appId.name) {
             return
         }
@@ -328,6 +342,12 @@ internal class InAppMessagesManager(
 
     // called when a new push subscription is added, or the app id is updated, or a new session starts
     private suspend fun fetchMessages(rywData: RywData) {
+        // Check before stamping lastTimeFetchedIAMs so a skipped fetch does
+        // not throttle the post-grant fetch.
+        if (_configModelStore.model.isAwaitingConsent) {
+            return
+        }
+
         // We only want to fetch IAMs if we know the app is in the
         // foreground, as we don't want to do this for background
         // events (such as push received), wasting resources for
@@ -552,7 +572,13 @@ internal class InAppMessagesManager(
         messageDisplayQueueMutex.withLock {
             Logging.debug("InAppMessagesManager.attemptToShowInAppMessage: $messageDisplayQueue")
             // If there are IAMs in the queue and nothing showing, show first in the queue
-            if (paused) {
+            if (_configModelStore.model.isAwaitingConsent) {
+                // Keep the message queued. Dequeuing it triggers a refused HTML
+                // download that marks it dismissed.
+                Logging.debug(
+                    "InAppMessagesManager.attemptToShowInAppMessage: Privacy consent is required and not given, in app messages will not be shown!",
+                )
+            } else if (paused) {
                 Logging.debug(
                     "InAppMessagesManager.attemptToShowInAppMessage: In app messaging is currently paused, in app messages will not be shown!",
                 )

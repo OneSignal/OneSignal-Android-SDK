@@ -42,7 +42,7 @@ internal class FirebaseAnalyticsTracker(
 ) : IAnalyticsTracker {
     private val isEnabled: Boolean
         get() {
-            return _configModelStore.model.firebaseAnalytics
+            return _configModelStore.model.firebaseAnalytics && !_configModelStore.model.isAwaitingConsent
         }
 
     private var lastReceivedTime: AtomicLong? = null

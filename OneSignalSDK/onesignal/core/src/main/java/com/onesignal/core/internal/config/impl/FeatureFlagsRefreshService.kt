@@ -33,6 +33,9 @@ import kotlin.coroutines.coroutineContext
  * from [ConfigModelStoreListener.fetchParams] that write the same appId back) are a no-op so we
  * don't double-fire the Turbine GET at startup. Genuine appId changes still cancel and restart.
  *
+ * Polling stops while privacy consent is required and not given, and resumes
+ * when consent ends the wait.
+ *
  * IMPORTANT: Constructor parameters must remain limited to types the IoC reflection can resolve
  * via [com.onesignal.common.services.IServiceProvider] (registered services or `List<Service>`).
  * Configuration knobs like [refreshIntervalMs] live as `internal var` instead so reflection in
@@ -61,6 +64,8 @@ internal class FeatureFlagsRefreshService(
      * appId). Cleared in [onUnfocused] so the next focus event always re-arms polling.
      */
     private var pollingAppId: String? = null
+
+    private var pollGeneration = 0
 
     override fun start() {
         applicationService.addApplicationLifecycleHandler(this)
@@ -91,7 +96,7 @@ internal class FeatureFlagsRefreshService(
         args: ModelChangedArgs,
         tag: String,
     ) {
-        if (args.property != ConfigModel::appId.name) {
+        if (args.property != ConfigModel::appId.name && !ConfigModel.isConsentChange(args)) {
             return
         }
         if (applicationService.isInForeground) {
@@ -114,7 +119,7 @@ internal class FeatureFlagsRefreshService(
     private fun restartForegroundPolling() {
         synchronized(this) {
             val appId = configModelStore.model.appId
-            if (appId.isEmpty()) {
+            if (appId.isEmpty() || configModelStore.model.isAwaitingConsent) {
                 pollJob?.cancel()
                 pollJob = null
                 pollingAppId = null
@@ -126,10 +131,14 @@ internal class FeatureFlagsRefreshService(
             }
             pollJob?.cancel()
             pollingAppId = appId
+            val generation = ++pollGeneration
             pollJob =
                 OneSignalDispatchers.launchOnIO {
-                    while (coroutineContext.isActive) {
-                        if (!applicationService.isInForeground) {
+                    while (coroutineContext.isActive && applicationService.isInForeground) {
+                        // Consent can change while the loop sleeps, before
+                        // onModelUpdated cancels pollJob.
+                        if (configModelStore.model.isAwaitingConsent) {
+                            releasePolling(generation)
                             break
                         }
                         val current = configModelStore.model.appId
@@ -145,6 +154,19 @@ internal class FeatureFlagsRefreshService(
                         delay(refreshIntervalMs)
                     }
                 }
+        }
+    }
+
+    /**
+     * Clears [pollingAppId] before the loop exits so a later trigger is not
+     * dropped as a duplicate.
+     */
+    private fun releasePolling(generation: Int) {
+        synchronized(this) {
+            if (generation == pollGeneration) {
+                pollJob = null
+                pollingAppId = null
+            }
         }
     }
 
