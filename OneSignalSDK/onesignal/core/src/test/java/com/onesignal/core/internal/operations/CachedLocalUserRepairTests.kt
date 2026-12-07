@@ -806,6 +806,52 @@ class CachedLocalUserRepairTests : FunSpec({
         }
     }
 
+    // What the RecoverFromDroppedLoginBug service did until SDK-5776 removed it. It acted on a
+    // logged-in user that still had a local onesignalId while no login-user at all was queued,
+    // which SDK 5.0.0 to 5.1.7 could leave behind and a 4xx on Create User still does. It ran on
+    // another thread once the repo was initialized, read the identity as it was by then, and
+    // appended a login. These two cases replace its two tests.
+
+    test("a logged-in cached user with no login queued gets the login the old recovery added") {
+        // Given
+        val harness = Harness(savedOperations(), cachedUser(IDENTIFIED_ID, EXTERNAL_ID, pushSubscription = null))
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then: the same operation, with nothing for it to wait on
+        harness.queued() shouldBe listOf("login-user $IDENTIFIED_ID")
+        val login = harness.queuedLogin(IDENTIFIED_ID)
+        login.appId shouldBe APP_ID
+        login.externalId shouldBe EXTERNAL_ID
+        login.existingOnesignalId shouldBe null
+        login.canStartExecute shouldBe true
+    }
+
+    test("the recovered login is queued by the time initialization completes, ahead of anything enqueued after it") {
+        // Given: the old service enqueued after initialization, from its own coroutine, so an
+        // operation the app enqueued in between ran ahead of the login. Nothing is sent while the
+        // Identity Verification requirement is unknown, which keeps the queue still here.
+        val harness = Harness(savedOperations(), cachedUser(IDENTIFIED_ID, EXTERNAL_ID), identityVerification = JwtRequirement.UNKNOWN)
+
+        // When
+        harness.startAndAwaitInitialized()
+        harness.operationRepo.enqueue(setProperty(IDENTIFIED_ID))
+        waitUntil("the later operation is queued") { harness.queued().size == 3 }
+
+        // Then
+        harness.queued() shouldBe
+            listOf("login-user $IDENTIFIED_ID", "create-subscription $IDENTIFIED_ID $PUSH_ID", "set-property $IDENTIFIED_ID")
+
+        // When: the remote params arrive and Identity Verification is not required
+        harness.configModelStore.model.useIdentityVerification = JwtRequirement.NOT_REQUIRED
+        harness.operationRepo.forceExecuteOperations()
+
+        // Then
+        waitUntil("the recovered login is sent") { harness.batches.isNotEmpty() }
+        harness.batches.first() shouldBe listOf("login-user $IDENTIFIED_ID", "create-subscription $IDENTIFIED_ID $PUSH_ID")
+    }
+
     // Waking the queue. The repair does not go through internalEnqueue, which is what normally
     // wakes the loop and, in the background, asks for a run.
 

@@ -407,7 +407,7 @@ internal class OperationRepo(
                     // Attach waiters, or wake them if execute already finished (post-create delay).
                     if (existingInQueue != null) {
                         val existingOp = existing.operation as LoginUserOperation
-                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. RecoverFromDroppedLoginBug enqueued with null).
+                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. the cached user repair in loadSavedOperations added it with null).
                         // Skip local ids: merging one would flip canStartExecute to false and strand the op,
                         // since a local id that never hit the backend will never receive an idTranslation.
                         val incomingExistingId = op.existingOnesignalId
