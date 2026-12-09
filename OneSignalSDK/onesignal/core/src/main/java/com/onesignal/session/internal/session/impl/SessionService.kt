@@ -1,5 +1,7 @@
 package com.onesignal.session.internal.session.impl
 
+import android.app.ActivityManager
+import android.os.Build
 import com.onesignal.common.IDManager
 import com.onesignal.common.events.EventProducer
 import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
@@ -15,9 +17,6 @@ import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.operations.IOperationRepo
-import com.onesignal.core.internal.preferences.IPreferencesService
-import com.onesignal.core.internal.preferences.PreferenceSessionKeys
-import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.core.internal.startup.IBootstrapService
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.core.internal.time.ITime
@@ -73,7 +72,7 @@ import kotlin.reflect.KMutableProperty1
  * and regaining it while in the foreground counts as a focus. A session that started without
  * consent was never reported, so it starts over once consent is given.
  */
-@Suppress("TooManyFunctions", "LongParameterList")
+@Suppress("TooManyFunctions")
 internal class SessionService(
     private val applicationService: IApplicationService,
     private val configModelStore: ConfigModelStore,
@@ -82,7 +81,6 @@ internal class SessionService(
     private val featureManager: IFeatureManager,
     private val identityModelStore: IdentityModelStore,
     private val operationRepo: IOperationRepo,
-    private val preferencesService: IPreferencesService,
 ) : ISessionService, IBootstrapService, IStartableService, IBackgroundService, IApplicationLifecycleHandler {
     // Not a constructor parameter, since the service container can only inject registered services.
     // Tests replace it with a test dispatcher so the end send stays on the virtual clock.
@@ -91,6 +89,9 @@ internal class SessionService(
     // Runs on the serial IO lane so it doesn't race the focus handlers. Not a constructor parameter
     // for the same reason as ioDispatcher; tests replace it to run the heartbeat on a virtual clock.
     internal var launchHeartbeat: (suspend () -> Unit) -> Job = OneSignalDispatchers::launchOnSerialIO
+
+    // Not a constructor parameter for the same reason as ioDispatcher; tests replace it.
+    internal var mainProcessExitTimes: () -> List<Long> = ::readMainProcessExitTimes
     private val heartbeat = Heartbeat()
 
     override val startTime: Long
@@ -620,54 +621,10 @@ internal class SessionService(
         // Capture on the caller's thread so activeDuration is unaffected by dispatcher latency.
         val unfocusTimeMs = time.currentTimeMillis
         val unfocusElapsedMs = time.elapsedRealtimeMillis
-        saveLastUnfocus(unfocusTimeMs, unfocusElapsedMs)
         runOnSerialIO {
             handleOnUnfocused(unfocusTimeMs, unfocusElapsedMs)
             sendCheckpoint()
         }
-    }
-
-    /**
-     * Swiping the app away from recents can kill it within milliseconds of the unfocus, before the
-     * serial IO lane records it or the session's buffered save lands. Written right away and apart
-     * from the session, so the next launch can still end the session with this visit.
-     */
-    private fun saveLastUnfocus(
-        unfocusTimeMs: Long,
-        unfocusElapsedMs: Long,
-    ) {
-        // Time without consent is not counted.
-        if (config?.isAwaitingConsent == true) return
-        preferencesService.saveStringNow(
-            PreferenceStores.SESSION,
-            PreferenceSessionKeys.PREFS_OS_SESSION_LAST_UNFOCUS,
-            "$unfocusTimeMs,$unfocusElapsedMs",
-        )
-    }
-
-    /** Adds the last visit if the app was killed after the unfocus but before the session saved it. */
-    private fun recordUnsavedUnfocus(session: SessionModel) {
-        val savedUnfocus =
-            preferencesService
-                .getString(PreferenceStores.SESSION, PreferenceSessionKeys.PREFS_OS_SESSION_LAST_UNFOCUS)
-                ?.split(',')
-                ?.mapNotNull { it.toLongOrNull() }
-                ?.takeIf { it.size == 2 }
-                ?: return
-        val (unfocusTimeMs, unfocusElapsedMs) = savedUnfocus
-        // A visit is recorded when the unfocus time is at or after its focus time.
-        val isRecorded = (session.unfocusTime ?: Long.MIN_VALUE) >= session.focusTime
-        // An unfocus before the saved focus belongs to an earlier visit.
-        if (isRecorded || unfocusTimeMs < session.focusTime) return
-        val dt =
-            if (session.usesSessionsApi) {
-                session.focusDurationAt(unfocusElapsedMs)
-            } else {
-                unfocusTimeMs - session.focusTime
-            }
-        Logging.debug("SessionService: adding time $dt from an unfocus the session didn't save")
-        session.activeDuration += dt
-        session.unfocusTime = unfocusTimeMs
     }
 
     private fun sendCheckpoint() {
@@ -712,6 +669,38 @@ internal class SessionService(
         session.unfocusTime = unfocusTimeMs
         session.lastHeartbeatTime = null
         Logging.log(LogLevel.DEBUG, "SessionService.onUnfocused adding time $dt for total: ${session.activeDuration}")
+    }
+
+    /**
+     * Swiping the app away from recents can kill it before its unfocus is saved, which would end the
+     * session without its last visit. Ends that visit when the process that held it died instead.
+     */
+    private fun recordUnsavedUnfocus(session: SessionModel) {
+        val isRecorded = (session.unfocusTime ?: Long.MIN_VALUE) >= session.focusTime
+        // Time without consent is not counted.
+        if (isRecorded || config?.isAwaitingConsent == true) return
+        // The first death after the focus is the process that was focused.
+        val exitTimeMs = mainProcessExitTimes().filter { it > session.focusTime }.minOrNull() ?: return
+        val dt = exitTimeMs - session.focusTime
+        Logging.debug("SessionService: adding time $dt from a visit that ended when the app was killed")
+        session.activeDuration += dt
+        session.unfocusTime = exitTimeMs
+    }
+
+    private fun readMainProcessExitTimes(): List<Long> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        val context = applicationService.appContext
+        return try {
+            context
+                .getSystemService(ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(null, 0, 0)
+                ?.filter { it.processName == context.applicationInfo.processName }
+                ?.map { it.timestamp }
+                ?: emptyList()
+        } catch (e: SecurityException) {
+            Logging.warn("SessionService: couldn't read process exits", e)
+            emptyList()
+        }
     }
 
     override fun subscribe(handler: ISessionLifecycleHandler) {

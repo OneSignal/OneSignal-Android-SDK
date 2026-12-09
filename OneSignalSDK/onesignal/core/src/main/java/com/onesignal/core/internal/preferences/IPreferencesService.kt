@@ -6,7 +6,6 @@ package com.onesignal.core.internal.preferences
  * preference.  Each key has a known data type, it's value can be fetched/stored as
  * needed.  Stored preferences will persist across the lifetime of the app installation.
  */
-@Suppress("TooManyFunctions")
 interface IPreferencesService {
     /**
      * Retrieve a [String] value identified by the [store] and [key] provided.
@@ -147,17 +146,6 @@ interface IPreferencesService {
         key: String,
         value: Set<String>?,
     )
-
-    /**
-     * Like [saveString], but written to disk right away on a background thread instead of after a
-     * buffering delay, so it survives a process killed moments later. Android writes the whole store,
-     * so use a small one, and don't also save the same key with [saveString].
-     */
-    fun saveStringNow(
-        store: String,
-        key: String,
-        value: String?,
-    )
 }
 
 object PreferenceStores {
@@ -170,12 +158,6 @@ object PreferenceStores {
      * The player purchase store, keys defined in [PreferencePlayerPurchasesKeys].
      */
     const val PLAYER_PURCHASES = "GTPlayerPurchases"
-
-    /**
-     * A small store for session values written with [IPreferencesService.saveStringNow], keys
-     * defined in [PreferenceSessionKeys].
-     */
-    const val SESSION = "OneSignalSession"
 }
 
 object PreferencePlayerPurchasesKeys {
@@ -314,12 +296,4 @@ object PreferenceOneSignalKeys {
      * store should be appended to this prefix.
      */
     const val MODEL_STORE_PREFIX = "MODEL_STORE_"
-}
-
-/** Keys for the [PreferenceStores.SESSION] store. */
-object PreferenceSessionKeys {
-    /**
-     * (String) The wall-clock and elapsed-realtime milliseconds of the last unfocus, as "time,elapsed".
-     */
-    const val PREFS_OS_SESSION_LAST_UNFOCUS = "PREFS_OS_SESSION_LAST_UNFOCUS"
 }

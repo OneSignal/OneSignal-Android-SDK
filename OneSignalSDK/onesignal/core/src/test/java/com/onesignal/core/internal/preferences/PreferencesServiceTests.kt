@@ -173,20 +173,6 @@ class PreferencesServiceTests : FunSpec({
         stringSetValue shouldBe setOf("default2-1", "default2-2")
     }
 
-    test("saveStringNow stores the value in android shared preferences without the buffered write loop") {
-        // Given
-        val preferencesService = PreferencesService(AndroidMockHelper.applicationService(), MockHelper.time(1000))
-
-        // When
-        preferencesService.saveStringNow(PreferenceStores.SESSION, mockStringPrefStoreKey, "now")
-        delay(500)
-
-        // Then
-        val store = ApplicationProvider.getApplicationContext<Context>().getSharedPreferences(PreferenceStores.SESSION, Context.MODE_PRIVATE)
-        store.getString(mockStringPrefStoreKey, null) shouldBe "now"
-        preferencesService.getString(PreferenceStores.SESSION, mockStringPrefStoreKey) shouldBe "now"
-    }
-
     test("save preference are stored in android shared preferences") {
         // Given
         val preferencesService = PreferencesService(AndroidMockHelper.applicationService(), MockHelper.time(1000))
