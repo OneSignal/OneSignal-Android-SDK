@@ -10,6 +10,7 @@ import com.onesignal.core.internal.backend.IParamsBackendService
 import com.onesignal.core.internal.backend.impl.FeatureFlagsBackendService
 import com.onesignal.core.internal.backend.impl.ParamsBackendService
 import com.onesignal.core.internal.background.IBackgroundManager
+import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.core.internal.background.impl.BackgroundManager
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.ConfigModelStoreListener
@@ -99,7 +100,9 @@ internal class CoreModule : IModule {
         builder.register<OperationModelStore>().provides<OperationModelStore>()
         builder.register<SessionStateModelStore>().provides<SessionStateModelStore>()
         builder.register<OperationRepo>()
+            .provides<OperationRepo>()
             .provides<IOperationRepo>()
+            .provides<IBackgroundService>()
             .provides<IStartableService>()
         builder.register<OperationRetryTrigger>().provides<IStartableService>()
 

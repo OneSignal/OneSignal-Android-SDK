@@ -85,10 +85,9 @@ internal class HttpClient(
         timeout: Int,
         headers: OptionalHeaders?,
     ): HttpResponse {
-        // If privacy consent is required but not yet given, any non-GET request should be blocked.
-        if (method != null && _configModelStore.model.consentRequired == true && _configModelStore.model.consentGiven != true) {
+        if (_configModelStore.model.isAwaitingConsent) {
             Logging.warn(
-                "$method `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
+                "${method ?: "GET"} `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
             )
             return HttpResponse(0, null, null)
         }
@@ -119,6 +118,14 @@ internal class HttpClient(
 
         val job =
             launchOnIO {
+                // makeRequest checked consent before the Retry-After wait and the wait for an
+                // IO thread, and consent can be withdrawn during either.
+                if (_configModelStore.model.isAwaitingConsent) {
+                    Logging.debug("HttpClient: ${method ?: "GET"} $url not sent, privacy consent was withdrawn while it waited")
+                    retVal = HttpResponse(0, null, null)
+                    return@launchOnIO
+                }
+
                 var httpResponse = -1
                 var con: HttpURLConnection? = null
 

@@ -16,6 +16,11 @@ interface IBackgroundManager {
     suspend fun runBackgroundServices()
 
     /**
+     * Schedule a background run for work queued while backgrounded. No-op in the foreground.
+     */
+    fun requestBackgroundSchedule()
+
+    /**
      * Cancel the running of the background services.
      */
     fun cancelRunBackgroundServices(): Boolean

@@ -106,7 +106,9 @@ internal class SessionService(
         get() {
             val session = this.session ?: return null
             val config = this.config ?: return null
-            return if (session.isValid) config.sessionFocusTimeout else null
+            if (!session.isValid) return null
+            val unfocusTime = session.unfocusTime ?: return config.sessionFocusTimeout
+            return (config.sessionFocusTimeout - (time.currentTimeMillis - unfocusTime)).coerceAtLeast(0L)
         }
 
     private val sessionLifeCycleNotifier: EventProducer<ISessionLifecycleHandler> = EventProducer()
@@ -278,22 +280,30 @@ internal class SessionService(
      * the SDK.
      */
     override suspend fun backgroundRun() {
-        val end = endSession() ?: return
-        // Without consent the end can't be sent, so it waits in the queue until consent is given.
-        if (config?.isAwaitingConsent == true) {
-            operationRepo.enqueue(end)
+        // SyncJob can run early for other services' work, before this session has timed out.
+        val session = this.session
+        val config = this.config
+        if (session?.isValid == true && config != null &&
+            session.isFocusTimeoutPending(time.currentTimeMillis, config.sessionFocusTimeout)
+        ) {
             return
         }
-        // Android 15+ blocks network requests started after this job finishes, so send the end now
-        // rather than after the queue's batching delay. Flushing is bounded to once per session.
-        // On timeout the end stays queued and is sent on the next app open.
-        // BackgroundManager runs this on Dispatchers.Unconfined, so without the switch the rest of its
-        // loop would resume on the operation repo thread that wakes the wait.
-        val sent =
-            withTimeoutOrNull(END_SESSION_SEND_TIMEOUT_MS) {
-                withContext(ioDispatcher) { operationRepo.enqueueAndWait(end, flush = true) }
-            }
-        Logging.debug("SessionService.backgroundRun: session end sent: $sent")
+        val end = endSession() ?: return
+        if (config?.isAwaitingConsent == true) {
+            // Without consent the end can't be sent, so it waits in the queue until consent is given.
+            operationRepo.enqueue(end)
+        } else {
+            // Android 15+ blocks network requests started after this job finishes, so send the end now
+            // rather than after the queue's batching delay. Flushing is bounded to once per session.
+            // On timeout the end stays queued and is sent on the next app open.
+            // BackgroundManager runs this on Dispatchers.Unconfined, so without the switch the rest of its
+            // loop would resume on the operation repo thread that wakes the wait.
+            val sent =
+                withTimeoutOrNull(END_SESSION_SEND_TIMEOUT_MS) {
+                    withContext(ioDispatcher) { operationRepo.enqueueAndWait(end, flush = true) }
+                }
+            Logging.debug("SessionService.backgroundRun: session end sent: $sent")
+        }
     }
 
     /**
@@ -379,6 +389,9 @@ internal class SessionService(
             hasFocused = true
             endSession()?.let { operationRepo.enqueue(it) }
         }
+
+        // Kept while paused for consent, so granting it can tell how long the pause ran.
+        if (config?.isAwaitingConsent != true) session.unfocusTime = null
 
         if (!session.isValid || (startedWithoutConsent && config?.isAwaitingConsent != true)) {
             // As the old session was made inactive, we need to create a new session

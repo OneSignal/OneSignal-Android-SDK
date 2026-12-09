@@ -217,6 +217,18 @@ internal class LoggerIdResolver(
             if (remoteLoggingParams.has("logLevel")) remoteLoggingParams.getString("logLevel") else null
         )
 
+    fun resolveConsentRequired(): Boolean? = readConfigBoolean(ConfigModel::consentRequired.name)
+
+    fun resolveConsentGiven(): Boolean? = readConfigBoolean(ConfigModel::consentGiven.name)
+
+    @Suppress("TooGenericExceptionCaught", "SwallowedException")
+    private fun readConfigBoolean(name: String): Boolean? =
+        try {
+            readConfigModel()?.takeIf { it.has(name) }?.getBoolean(name)
+        } catch (e: Exception) {
+            null
+        }
+
     /** Resolves the install ID; "InstallId-Null" when absent, "InstallId-NotFound" on error. */
     @Suppress("TooGenericExceptionCaught", "SwallowedException")
     fun resolveInstallId(): String {

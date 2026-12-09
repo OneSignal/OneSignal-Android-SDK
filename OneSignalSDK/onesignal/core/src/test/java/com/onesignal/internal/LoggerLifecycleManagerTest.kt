@@ -65,6 +65,8 @@ class LoggerLifecycleManagerTest : FunSpec({
         LoggerLifecycleManager(
             context = context,
             featureManagerProvider = { featureManager },
+            consentRequired = { null },
+            consentGiven = { null },
             fileStoreFactory = { mockk<ILogFileStore>(relaxed = true) },
             anrDetectorFactory = { _, _, _ -> anrDetector },
             remoteTelemetryFactory = { _, _ -> remoteTelemetry },
@@ -224,6 +226,8 @@ class LoggerLifecycleManagerTest : FunSpec({
             LoggerLifecycleManager(
                 context = context,
                 featureManagerProvider = { featureManager },
+                consentRequired = { null },
+                consentGiven = { null },
                 platformProviderFactory = { _, _ -> mockk(relaxed = true) },
                 logger = mockk(relaxed = true),
                 fileStoreFactory = { mockk<ILogFileStore>(relaxed = true) },
@@ -249,6 +253,8 @@ class LoggerLifecycleManagerTest : FunSpec({
             LoggerLifecycleManager(
                 context = context,
                 featureManagerProvider = { featureManager },
+                consentRequired = { null },
+                consentGiven = { null },
                 platformProviderFactory = { _, _ -> mockk(relaxed = true) },
                 logger = mockk(relaxed = true),
                 fileStoreFactory = { mockk<ILogFileStore>(relaxed = true) },
@@ -284,6 +290,8 @@ class LoggerLifecycleManagerTest : FunSpec({
         LoggerLifecycleManager(
             context = context,
             featureManagerProvider = { featureManager },
+            consentRequired = { null },
+            consentGiven = { null },
             platformProviderFactory = { _, _ -> platformProvider },
             logger = mockk(relaxed = true),
             fileStoreFactory = { mockk<ILogFileStore>(relaxed = true) },

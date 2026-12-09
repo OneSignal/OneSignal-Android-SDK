@@ -94,15 +94,9 @@ internal class OneSignalImpV2 : IOneSignal,
                 _consentGiven == true
             }
         set(value) {
-            val grantedNow =
-                synchronized(configLock) {
-                    val oldValue = _consentGiven
-                    _consentGiven = value
-                    if (configApplied) configModel.consentGiven = value
-                    configApplied && oldValue != value && value
-                }
-            if (grantedNow) {
-                operationRepo.forceExecuteOperations()
+            synchronized(configLock) {
+                _consentGiven = value
+                if (configApplied) configModel.consentGiven = value
             }
         }
 
@@ -217,12 +211,20 @@ internal class OneSignalImpV2 : IOneSignal,
 
     // get the current config model, if there is one
     private val configModel: ConfigModel by lazy { services.getService<ConfigModelStore>().model }
+
+    // LoggerLifecycleManager reads _consentRequired, _consentGiven, and
+    // configApplied without configLock.
+    @Volatile
     private var _consentRequired: Boolean? = null
+
+    @Volatile
     private var _consentGiven: Boolean? = null
     private var _disableGMSMissingPrompt: Boolean? = null
 
     // Guards the pre-init fields above and [configApplied], so a setter racing updateConfig is never lost.
     private val configLock: Any = Any()
+
+    @Volatile
     private var configApplied = false
 
     // Set once services are bootstrapped; a retry after FAILED must not subscribe listeners twice.
@@ -281,8 +283,14 @@ internal class OneSignalImpV2 : IOneSignal,
         val featureManagerProvider = { services.getService<IFeatureManager>() }
         if (observabilityManager == null) {
             observabilityManager =
-                LoggerLifecycleManager(context = context, featureManagerProvider = featureManagerProvider)
-                    .also { it.initializeFromCachedConfig() }
+                LoggerLifecycleManager(
+                    context = context,
+                    featureManagerProvider = featureManagerProvider,
+                    // Do not acquire configLock here. LoggerLifecycleManager calls these under its
+                    // own lock while setters notify it under configLock.
+                    consentRequired = { if (configApplied) configModel.consentRequired else _consentRequired },
+                    consentGiven = { if (configApplied) configModel.consentGiven else _consentGiven },
+                ).also { it.initializeFromCachedConfig() }
         }
         logStartupDiagnostics(context)
 
