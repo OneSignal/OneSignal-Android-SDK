@@ -307,6 +307,8 @@ internal class SessionService(
      * @return the operation that ends the session through the sessions API, for the caller to enqueue.
      */
     private fun endSession(): UpdateSessionOperation? {
+        // A binder call, so made before taking the lock.
+        val killedFocusExits = killedFocusExits()
         // Locked with handleSplit, which runs on the serial IO lane, so only one of them ends the session.
         val (end, activeDuration, usesSessionsApi) =
             synchronized(this) {
@@ -314,7 +316,7 @@ internal class SessionService(
                 // This can happen when SyncJobService races with
                 // an in-flight initWithContext that has not yet reached bootstrapServices().
                 val session = this.session?.takeIf { it.isValid } ?: return null
-                recordUnsavedUnfocus(session)
+                recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
                 Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
 
@@ -336,6 +338,8 @@ internal class SessionService(
                 session.activeDuration = 0L
                 session.lastHeartbeatDuration = 0L
                 session.lastHeartbeatTime = null
+                session.lastHeartbeatWallTime = null
+                session.isFocusCounting = false
                 session.isValid = false
                 Triple(end, activeDuration, usesSessionsApi)
             }
@@ -409,6 +413,7 @@ internal class SessionService(
         }
         isFocused = true
         pausedForConsent = config?.isAwaitingConsent == true
+        session.isFocusCounting = !pausedForConsent
         if (session.usesSessionsApi && !pausedForConsent) heartbeat.start(session) else heartbeat.stop()
     }
 
@@ -464,6 +469,7 @@ internal class SessionService(
         session.activeDuration = 0L
         session.lastHeartbeatDuration = 0L
         session.lastHeartbeatTime = null
+        session.lastHeartbeatWallTime = null
         if (counting) {
             startNextSession(session, nowMs, elapsedMs, null)
             if (session.usesSessionsApi) heartbeat.start(session) else heartbeat.stop()
@@ -602,6 +608,7 @@ internal class SessionService(
                 session.lastHeartbeatDuration = duration
                 // Measured from the focus, so a wall-clock jump mid-focus can't move a killed session's end.
                 session.lastHeartbeatTime = session.focusTime + focusDuration
+                session.lastHeartbeatWallTime = time.currentTimeMillis
                 if (releaseHeldCreate(session)) {
                     updateSessionOperation(session, duration)?.let { operationRepo.enqueue(it) }
                 }
@@ -658,6 +665,7 @@ internal class SessionService(
         }
         heartbeat.stop()
         isFocused = false
+        session.isFocusCounting = false
         if (pausedForConsent) {
             pausedForConsent = false
             return
@@ -672,39 +680,56 @@ internal class SessionService(
         session.activeDuration += dt
         session.unfocusTime = unfocusTimeMs
         session.lastHeartbeatTime = null
+        session.lastHeartbeatWallTime = null
         Logging.log(LogLevel.DEBUG, "SessionService.onUnfocused adding time $dt for total: ${session.activeDuration}")
     }
 
     /**
-     * Swiping the app away from recents can kill it before its unfocus is saved, which would end the
-     * session without its last visit. Ends that visit when the process that held it died instead.
+     * The deaths of the process whose counting focus has no saved unfocus, with its pid. Swiping the
+     * app away from recents can kill it before its unfocus is saved.
      */
-    private fun recordUnsavedUnfocus(session: SessionModel) {
-        val isRecorded = (session.unfocusTime ?: Long.MIN_VALUE) >= session.focusTime
-        val focusPid = session.focusPid
-        // Time without consent is not counted.
-        if (isRecorded || focusPid == null || config?.isAwaitingConsent == true) return
-        // Matched by pid, since the focused process may have left no record and a later one would
-        // count the whole gap. A pid reused after the focus is too unlikely to matter.
-        val exitTimeMs = processExitTimes(focusPid).filter { it > session.focusTime }.minOrNull() ?: return
-        val dt = exitTimeMs - session.focusTime
-        Logging.debug("SessionService: adding time $dt from a visit that ended when the app was killed")
+    @Suppress("TooGenericExceptionCaught")
+    private fun killedFocusExits(): Pair<Int, List<Long>>? {
+        val pid = session?.takeIf { it.isValid && it.isFocusCounting }?.focusPid ?: return null
+        return try {
+            pid to processExitTimes(pid)
+        } catch (e: Exception) {
+            // ActivityManager rethrows a binder failure unchecked.
+            Logging.warn("SessionService: couldn't read process exits", e)
+            null
+        }
+    }
+
+    /**
+     * Ends a counting focus that was killed before its unfocus was saved when its process died.
+     * Matched by pid, since the focused process may have left no record and a later one would count
+     * the whole gap. A pid reused after the focus is too unlikely to matter.
+     */
+    private fun recordKilledFocus(
+        session: SessionModel,
+        exits: Pair<Int, List<Long>>?,
+    ) {
+        val (_, exitTimes) = exits?.takeIf { (pid, _) -> session.isFocusCounting && pid == session.focusPid } ?: return
+        val exitTimeMs = exitTimes.filter { it > session.focusTime }.minOrNull() ?: return
+        // The heartbeat measured the focus on the monotonic clock, so a wall-clock change before it is taken out.
+        val heartbeatWallTime = session.lastHeartbeatWallTime
+        val heartbeatTime = session.lastHeartbeatTime
+        val clockChangeMs = if (heartbeatWallTime != null && heartbeatTime != null) heartbeatWallTime - heartbeatTime else 0L
+        val endTimeMs = exitTimeMs - clockChangeMs
+        val dt = (endTimeMs - session.focusTime).coerceAtLeast(0L)
+        Logging.debug("SessionService: adding time $dt from a focus that ended when the app was killed")
         session.activeDuration += dt
-        session.unfocusTime = exitTimeMs
+        session.unfocusTime = endTimeMs
+        session.isFocusCounting = false
     }
 
     private fun readProcessExitTimes(pid: Int): List<Long> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
-        return try {
-            applicationService.appContext
-                .getSystemService(ActivityManager::class.java)
-                ?.getHistoricalProcessExitReasons(null, pid, 0)
-                ?.map { it.timestamp }
-                ?: emptyList()
-        } catch (e: SecurityException) {
-            Logging.warn("SessionService: couldn't read process exits", e)
-            emptyList()
-        }
+        return applicationService.appContext
+            .getSystemService(ActivityManager::class.java)
+            ?.getHistoricalProcessExitReasons(null, pid, 0)
+            ?.map { it.timestamp }
+            ?: emptyList()
     }
 
     override fun subscribe(handler: ISessionLifecycleHandler) {
@@ -747,8 +772,9 @@ private fun SessionModel.focusDurationAt(elapsedRealtimeMs: Long): Long =
     (elapsedRealtimeMs - focusElapsedRealtime).coerceAtLeast(0L)
 
 /**
- * An app killed while focused never adds its last focus to [SessionModel.activeDuration] or sets
- * [SessionModel.unfocusTime], so fall back to the last focus or heartbeat, whichever is later.
+ * An app killed while focused adds its last focus to [SessionModel.activeDuration] and sets
+ * [SessionModel.unfocusTime] only when its process death was found, so otherwise fall back to the
+ * last focus or heartbeat, whichever is later.
  */
 private fun endSessionOperation(session: SessionModel): UpdateSessionOperation? =
     updateSessionOperation(
