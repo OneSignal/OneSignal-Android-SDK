@@ -7,7 +7,7 @@
 <p align="center">Push notifications and in-app messages for Android apps.</p>
 
 #### Installation
-See OneSignal's [Android Native SDK Setup Guide](https://documentation.onesignal.com/docs/android-sdk-setup) for documentation.
+See OneSignal's [Android Native SDK Setup Guide](https://documentation.onesignal.com/docs/android-sdk-setup) for documentation. For Amazon Fire OS devices, see the [Amazon SDK Setup Guide](https://documentation.onesignal.com/docs/en/amazon-sdk-setup).
 
 #### API
 See OneSignal's [Android Native SDK API](https://documentation.onesignal.com/docs/android-native-sdk) page for a list of all available methods.
