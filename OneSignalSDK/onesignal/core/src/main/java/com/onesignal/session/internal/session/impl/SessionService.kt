@@ -2,6 +2,7 @@ package com.onesignal.session.internal.session.impl
 
 import android.app.ActivityManager
 import android.os.Build
+import android.os.Process
 import com.onesignal.common.IDManager
 import com.onesignal.common.events.EventProducer
 import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
@@ -90,8 +91,9 @@ internal class SessionService(
     // for the same reason as ioDispatcher; tests replace it to run the heartbeat on a virtual clock.
     internal var launchHeartbeat: (suspend () -> Unit) -> Job = OneSignalDispatchers::launchOnSerialIO
 
-    // Not a constructor parameter for the same reason as ioDispatcher; tests replace it.
-    internal var mainProcessExitTimes: () -> List<Long> = ::readMainProcessExitTimes
+    // Not constructor parameters for the same reason as ioDispatcher; tests replace them.
+    internal var currentPid: () -> Int = Process::myPid
+    internal var processExitTimes: (pid: Int) -> List<Long> = ::readProcessExitTimes
     private val heartbeat = Heartbeat()
 
     override val startTime: Long
@@ -402,6 +404,7 @@ internal class SessionService(
             // when onUnfocused is called.
             session.focusTime = focusTimeMs
             session.focusElapsedRealtime = focusElapsedMs
+            session.focusPid = currentPid()
             sessionLifeCycleNotifier.fire { it.onSessionActive() }
         }
         isFocused = true
@@ -418,6 +421,7 @@ internal class SessionService(
         session.sessionsApiStartTime = startTimeMs
         session.focusTime = startTimeMs
         session.focusElapsedRealtime = startElapsedMs
+        session.focusPid = currentPid()
         session.unfocusTime = null
         session.isSplitPending = false
         session.onesignalId =
@@ -677,24 +681,24 @@ internal class SessionService(
      */
     private fun recordUnsavedUnfocus(session: SessionModel) {
         val isRecorded = (session.unfocusTime ?: Long.MIN_VALUE) >= session.focusTime
+        val focusPid = session.focusPid
         // Time without consent is not counted.
-        if (isRecorded || config?.isAwaitingConsent == true) return
-        // The first death after the focus is the process that was focused.
-        val exitTimeMs = mainProcessExitTimes().filter { it > session.focusTime }.minOrNull() ?: return
+        if (isRecorded || focusPid == null || config?.isAwaitingConsent == true) return
+        // Matched by pid, since the focused process may have left no record and a later one would
+        // count the whole gap. A pid reused after the focus is too unlikely to matter.
+        val exitTimeMs = processExitTimes(focusPid).filter { it > session.focusTime }.minOrNull() ?: return
         val dt = exitTimeMs - session.focusTime
         Logging.debug("SessionService: adding time $dt from a visit that ended when the app was killed")
         session.activeDuration += dt
         session.unfocusTime = exitTimeMs
     }
 
-    private fun readMainProcessExitTimes(): List<Long> {
+    private fun readProcessExitTimes(pid: Int): List<Long> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
-        val context = applicationService.appContext
         return try {
-            context
+            applicationService.appContext
                 .getSystemService(ActivityManager::class.java)
-                ?.getHistoricalProcessExitReasons(null, 0, 0)
-                ?.filter { it.processName == context.applicationInfo.processName }
+                ?.getHistoricalProcessExitReasons(null, pid, 0)
                 ?.map { it.timestamp }
                 ?: emptyList()
         } catch (e: SecurityException) {

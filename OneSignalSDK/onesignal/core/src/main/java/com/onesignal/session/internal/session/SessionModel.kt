@@ -107,6 +107,16 @@ class SessionModel : Model() {
         }
 
     /**
+     * The process that had the last focus, so the next launch can find when it died if it was
+     * killed before its unfocus was saved. Null until the first focus.
+     */
+    var focusPid: Int?
+        get() = getOptIntProperty(::focusPid.name)
+        set(value) {
+            setOptIntProperty(::focusPid.name, value)
+        }
+
+    /**
      * Whether this session reports through the sessions API instead of the legacy session paths.
      * Decided by [com.onesignal.features.FeatureFlag.SDK_SESSIONS_V2_API_CUTOVER] when the session
      * starts and fixed until it ends, so a session never mixes paths. Read this rather than the
