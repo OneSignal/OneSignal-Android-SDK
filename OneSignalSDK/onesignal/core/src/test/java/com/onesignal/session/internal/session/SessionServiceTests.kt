@@ -1579,7 +1579,6 @@ class SessionServiceTests : FunSpec({
         it.unfocusTime = focusTime - 15 * MINUTE_MS
         it.focusTime = focusTime
         it.focusPid = FOCUSED_PID
-        it.isFocusCounting = true
     }
 
     test("focus saves the focused process") {
@@ -1595,7 +1594,6 @@ class SessionServiceTests : FunSpec({
 
         // Then
         sessionModelStore.model.focusPid shouldBe CURRENT_PID
-        sessionModelStore.model.isFocusCounting shouldBe true
     }
 
     test("cold start after a kill before the unfocus was saved ends the visit when the app died") {
@@ -1716,29 +1714,27 @@ class SessionServiceTests : FunSpec({
         end.activeDuration shouldBe 10 * MINUTE_MS
     }
 
-    test("cold start adds no time from app deaths when the last unfocus was saved") {
+    test("an app killed after its unfocus was saved adds no time from its death") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
-        val focusTime = 1_000L
-        storeFocusedSession(mocks, focusTime)
-        val unfocusTime = focusTime + MINUTE_MS
-        mocks.sessionModelStore {
-            it.activeDuration = 6 * MINUTE_MS
-            it.unfocusTime = unfocusTime
-            it.isFocusCounting = false
-        }
-        mocks.processExits += FOCUSED_PID to focusTime + 10 * MINUTE_MS
-        mocks.currentTime = focusTime + 60 * MINUTE_MS
         val sessionService = mocks.sessionService
         sessionService.bootstrap()
         sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(10 * MINUTE_MS)
+        mocks.currentTime += 10 * MINUTE_MS
+        val unfocusTime = mocks.currentTime
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.processExits += CURRENT_PID to unfocusTime + 60 * MINUTE_MS
 
         // When
-        sessionService.onFocus(false)
+        sessionService.backgroundRun()
 
         // Then
         val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
-        end.activeDuration shouldBe 6 * MINUTE_MS
+        end.activeDuration shouldBe 10 * MINUTE_MS
         end.endTime shouldBe unfocusTime
     }
 

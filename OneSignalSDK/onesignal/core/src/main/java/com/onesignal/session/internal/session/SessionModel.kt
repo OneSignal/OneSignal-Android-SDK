@@ -117,18 +117,9 @@ class SessionModel : Model() {
         }
 
     /**
-     * Whether the last focus counts toward [activeDuration] and has had no unfocus since. A focus
-     * paused for privacy consent doesn't count.
-     */
-    var isFocusCounting: Boolean
-        get() = getBooleanProperty(::isFocusCounting.name) { false }
-        set(value) {
-            setBooleanProperty(::isFocusCounting.name, value)
-        }
-
-    /**
-     * The process that had the last focus, so the next launch can find when it died if it was
-     * killed before its unfocus was saved. Null until the first focus.
+     * The process with a focus that counts toward [activeDuration] and has had no unfocus since, so
+     * the next launch can find when it died if it was killed first. Null otherwise, including for a
+     * focus paused for privacy consent.
      */
     var focusPid: Int?
         get() = getOptIntProperty(::focusPid.name)

@@ -339,7 +339,7 @@ internal class SessionService(
                 session.lastHeartbeatDuration = 0L
                 session.lastHeartbeatTime = null
                 session.lastHeartbeatWallTime = null
-                session.isFocusCounting = false
+                session.focusPid = null
                 session.isValid = false
                 Triple(end, activeDuration, usesSessionsApi)
             }
@@ -408,12 +408,11 @@ internal class SessionService(
             // when onUnfocused is called.
             session.focusTime = focusTimeMs
             session.focusElapsedRealtime = focusElapsedMs
-            session.focusPid = currentPid()
             sessionLifeCycleNotifier.fire { it.onSessionActive() }
         }
         isFocused = true
         pausedForConsent = config?.isAwaitingConsent == true
-        session.isFocusCounting = !pausedForConsent
+        session.focusPid = if (pausedForConsent) null else currentPid()
         if (session.usesSessionsApi && !pausedForConsent) heartbeat.start(session) else heartbeat.stop()
     }
 
@@ -426,7 +425,6 @@ internal class SessionService(
         session.sessionsApiStartTime = startTimeMs
         session.focusTime = startTimeMs
         session.focusElapsedRealtime = startElapsedMs
-        session.focusPid = currentPid()
         session.unfocusTime = null
         session.isSplitPending = false
         session.onesignalId =
@@ -665,7 +663,7 @@ internal class SessionService(
         }
         heartbeat.stop()
         isFocused = false
-        session.isFocusCounting = false
+        session.focusPid = null
         if (pausedForConsent) {
             pausedForConsent = false
             return
@@ -690,7 +688,7 @@ internal class SessionService(
      */
     @Suppress("TooGenericExceptionCaught")
     private fun killedFocusExits(): Pair<Int, List<Long>>? {
-        val pid = session?.takeIf { it.isValid && it.isFocusCounting }?.focusPid ?: return null
+        val pid = session?.takeIf { it.isValid }?.focusPid ?: return null
         return try {
             pid to processExitTimes(pid)
         } catch (e: Exception) {
@@ -709,7 +707,7 @@ internal class SessionService(
         session: SessionModel,
         exits: Pair<Int, List<Long>>?,
     ) {
-        val (_, exitTimes) = exits?.takeIf { (pid, _) -> session.isFocusCounting && pid == session.focusPid } ?: return
+        val (_, exitTimes) = exits?.takeIf { (pid, _) -> pid == session.focusPid } ?: return
         val exitTimeMs = exitTimes.filter { it > session.focusTime }.minOrNull() ?: return
         // The heartbeat measured the focus on the monotonic clock, so a wall-clock change before it is taken out.
         val heartbeatWallTime = session.lastHeartbeatWallTime
@@ -720,7 +718,6 @@ internal class SessionService(
         Logging.debug("SessionService: adding time $dt from a focus that ended when the app was killed")
         session.activeDuration += dt
         session.unfocusTime = endTimeMs
-        session.isFocusCounting = false
     }
 
     private fun readProcessExitTimes(pid: Int): List<Long> {
