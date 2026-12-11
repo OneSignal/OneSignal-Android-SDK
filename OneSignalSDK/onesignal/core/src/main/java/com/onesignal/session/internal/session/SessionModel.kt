@@ -103,6 +103,16 @@ class SessionModel : Model() {
         }
 
     /**
+     * The wall-clock time of the last heartbeat, set and cleared with [lastHeartbeatTime]. The gap
+     * between the two is the wall-clock change since the focus.
+     */
+    var lastHeartbeatWallTime: Long?
+        get() = getOptLongProperty(::lastHeartbeatWallTime.name)
+        set(value) {
+            setOptLongProperty(::lastHeartbeatWallTime.name, value)
+        }
+
+    /**
      * [focusTime] from a monotonic clock ([com.onesignal.core.internal.time.ITime.elapsedRealtimeMillis]).
      * Used instead of [focusTime] to measure [activeDuration] when [usesSessionsApi].
      */
@@ -110,6 +120,17 @@ class SessionModel : Model() {
         get() = getLongProperty(::focusElapsedRealtime.name) { 0L }
         set(value) {
             setLongProperty(::focusElapsedRealtime.name, value)
+        }
+
+    /**
+     * The process with a focus that counts toward [activeDuration] and has had no unfocus since, so
+     * the next launch can find when it died if it was killed first. Null otherwise, including for a
+     * focus paused for privacy consent.
+     */
+    var focusPid: Int?
+        get() = getOptIntProperty(::focusPid.name)
+        set(value) {
+            setOptIntProperty(::focusPid.name, value)
         }
 
     /**

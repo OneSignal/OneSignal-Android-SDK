@@ -1,5 +1,8 @@
 package com.onesignal.session.internal.session.impl
 
+import android.app.ActivityManager
+import android.os.Build
+import android.os.Process
 import com.onesignal.common.IDManager
 import com.onesignal.common.events.EventProducer
 import com.onesignal.common.modeling.ISingletonModelStoreChangeHandler
@@ -87,6 +90,10 @@ internal class SessionService(
     // Runs on the serial IO lane so it doesn't race the focus handlers. Not a constructor parameter
     // for the same reason as ioDispatcher; tests replace it to run the heartbeat on a virtual clock.
     internal var launchHeartbeat: (suspend () -> Unit) -> Job = OneSignalDispatchers::launchOnSerialIO
+
+    // Not constructor parameters for the same reason as ioDispatcher; tests replace them.
+    internal var currentPid: () -> Int = Process::myPid
+    internal var processExitTimes: (pid: Int) -> List<Long> = ::readProcessExitTimes
     private val heartbeat = Heartbeat()
 
     override val startTime: Long
@@ -129,6 +136,10 @@ internal class SessionService(
     private var startedWithoutConsent = false
 
     private val pendingDirectAttributionId = AtomicReference<String?>()
+
+    // Lets an end that read process deaths outside the lock tell whether a focus started the next session meanwhile.
+    @Volatile
+    private var sessionStarts = 0
 
     override fun bootstrap() {
         session = sessionModelStore.model
@@ -310,13 +321,18 @@ internal class SessionService(
      * @return the operation that ends the session through the sessions API, for the caller to enqueue.
      */
     private fun endSession(): UpdateSessionOperation? {
+        val sessionStartsBeforeRead = sessionStarts
+        // A binder call, so made before taking the lock.
+        val killedFocusExits = killedFocusExits()
         // Locked with handleSplit, which runs on the serial IO lane, so only one of them ends the session.
         val (end, activeDuration, usesSessionsApi) =
             synchronized(this) {
                 // Defensive: if bootstrap() has not run yet, there is no session state to end.
                 // This can happen when SyncJobService races with
                 // an in-flight initWithContext that has not yet reached bootstrapServices().
-                val session = this.session?.takeIf { it.isValid } ?: return null
+                // A focus can also have started the next session during the read.
+                val session = this.session?.takeIf { it.isValid && sessionStarts == sessionStartsBeforeRead } ?: return null
+                recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
                 Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
 
@@ -338,6 +354,8 @@ internal class SessionService(
                 session.activeDuration = 0L
                 session.lastHeartbeatDuration = 0L
                 session.lastHeartbeatTime = null
+                session.lastHeartbeatWallTime = null
+                session.focusPid = null
                 session.isValid = false
                 Triple(end, activeDuration, usesSessionsApi)
             }
@@ -397,6 +415,7 @@ internal class SessionService(
             // As the old session was made inactive, we need to create a new session
             shouldFireOnSubscribe = firedOnSubscribe
             session.sessionId = UUID.randomUUID().toString()
+            sessionStarts++
             session.startTime = focusTimeMs
             startNextSession(session, focusTimeMs, focusElapsedMs, directAttributionId)
             session.isValid = true
@@ -413,6 +432,7 @@ internal class SessionService(
         }
         isFocused = true
         pausedForConsent = config?.isAwaitingConsent == true
+        session.focusPid = if (pausedForConsent) null else currentPid()
         if (session.usesSessionsApi && !pausedForConsent) heartbeat.start(session) else heartbeat.stop()
     }
 
@@ -467,6 +487,7 @@ internal class SessionService(
         session.activeDuration = 0L
         session.lastHeartbeatDuration = 0L
         session.lastHeartbeatTime = null
+        session.lastHeartbeatWallTime = null
         if (counting) {
             startNextSession(session, nowMs, elapsedMs, null)
             if (session.usesSessionsApi) heartbeat.start(session) else heartbeat.stop()
@@ -605,6 +626,7 @@ internal class SessionService(
                 session.lastHeartbeatDuration = duration
                 // Measured from the focus, so a wall-clock jump mid-focus can't move a killed session's end.
                 session.lastHeartbeatTime = session.focusTime + focusDuration
+                session.lastHeartbeatWallTime = time.currentTimeMillis
                 if (releaseHeldCreate(session)) {
                     updateSessionOperation(session, duration)?.let { operationRepo.enqueue(it) }
                 }
@@ -661,6 +683,7 @@ internal class SessionService(
         }
         heartbeat.stop()
         isFocused = false
+        session.focusPid = null
         if (pausedForConsent) {
             pausedForConsent = false
             return
@@ -675,7 +698,55 @@ internal class SessionService(
         session.activeDuration += dt
         session.unfocusTime = unfocusTimeMs
         session.lastHeartbeatTime = null
+        session.lastHeartbeatWallTime = null
         Logging.log(LogLevel.DEBUG, "SessionService.onUnfocused adding time $dt for total: ${session.activeDuration}")
+    }
+
+    /**
+     * The deaths of the process whose counting focus has no saved unfocus, with its pid. Swiping the
+     * app away from recents can kill it before its unfocus is saved.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun killedFocusExits(): Pair<Int, List<Long>>? {
+        val pid = session?.takeIf { it.isValid }?.focusPid ?: return null
+        return try {
+            pid to processExitTimes(pid)
+        } catch (e: Exception) {
+            // ActivityManager rethrows a binder failure unchecked.
+            Logging.warn("SessionService: couldn't read process exits", e)
+            null
+        }
+    }
+
+    /**
+     * Ends a counting focus that was killed before its unfocus was saved when its process died.
+     * Matched by pid, since the focused process may have left no record and a later one would count
+     * the whole gap. A pid reused after the focus is too unlikely to matter.
+     */
+    private fun recordKilledFocus(
+        session: SessionModel,
+        exits: Pair<Int, List<Long>>?,
+    ) {
+        val (_, exitTimes) = exits?.takeIf { (pid, _) -> pid == session.focusPid } ?: return
+        val exitTimeMs = exitTimes.filter { it > session.focusTime }.minOrNull() ?: return
+        // The heartbeat measured the focus on the monotonic clock, so a wall-clock change before it is taken out.
+        val heartbeatWallTime = session.lastHeartbeatWallTime
+        val heartbeatTime = session.lastHeartbeatTime
+        val clockChangeMs = if (heartbeatWallTime != null && heartbeatTime != null) heartbeatWallTime - heartbeatTime else 0L
+        val endTimeMs = exitTimeMs - clockChangeMs
+        val dt = (endTimeMs - session.focusTime).coerceAtLeast(0L)
+        Logging.debug("SessionService: adding time $dt from a focus that ended when the app was killed")
+        session.activeDuration += dt
+        session.unfocusTime = endTimeMs
+    }
+
+    private fun readProcessExitTimes(pid: Int): List<Long> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        return applicationService.appContext
+            .getSystemService(ActivityManager::class.java)
+            ?.getHistoricalProcessExitReasons(null, pid, 0)
+            ?.map { it.timestamp }
+            ?: emptyList()
     }
 
     override fun subscribe(handler: ISessionLifecycleHandler) {
@@ -718,8 +789,9 @@ private fun SessionModel.focusDurationAt(elapsedRealtimeMs: Long): Long =
     (elapsedRealtimeMs - focusElapsedRealtime).coerceAtLeast(0L)
 
 /**
- * An app killed while focused never adds its last focus to [SessionModel.activeDuration] or sets
- * [SessionModel.unfocusTime], so fall back to the last focus or heartbeat, whichever is later.
+ * An app killed while focused adds its last focus to [SessionModel.activeDuration] and sets
+ * [SessionModel.unfocusTime] only when its process death was found, so otherwise fall back to the
+ * last focus or heartbeat, whichever is later.
  */
 private fun endSessionOperation(session: SessionModel): UpdateSessionOperation? =
     updateSessionOperation(
