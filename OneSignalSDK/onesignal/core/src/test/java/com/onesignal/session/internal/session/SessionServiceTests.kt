@@ -1644,6 +1644,35 @@ class SessionServiceTests : FunSpec({
         end.endTime shouldBe deathTime
     }
 
+    test("background run reading process deaths doesn't end the session a cold start began meanwhile") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        val sessionModelStore = storeFocusedSession(mocks, focusTime)
+        mocks.processExits += FOCUSED_PID to focusTime + 10 * MINUTE_MS
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val readExits = sessionService.processExitTimes
+        var coldStarted = false
+        sessionService.processExitTimes = { pid ->
+            if (!coldStarted) {
+                coldStarted = true
+                sessionService.onFocus(false)
+            }
+            readExits(pid)
+        }
+
+        // When
+        sessionService.backgroundRun()
+
+        // Then
+        mocks.enqueued.filterIsInstance<UpdateSessionOperation>().filter { it.isEnd }.size shouldBe 1
+        sessionModelStore.model.isValid shouldBe true
+        sessionModelStore.model.focusTime shouldBe mocks.currentTime
+    }
+
     test("cold start ignores the deaths of processes that didn't have the focus") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)

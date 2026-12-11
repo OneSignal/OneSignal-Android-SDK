@@ -135,6 +135,10 @@ internal class SessionService(
 
     private val pendingDirectAttributionId = AtomicReference<String?>()
 
+    // Lets an end that read process deaths outside the lock tell whether a focus started the next session meanwhile.
+    @Volatile
+    private var sessionStarts = 0
+
     override fun bootstrap() {
         session = sessionModelStore.model
         config = configModelStore.model
@@ -307,6 +311,7 @@ internal class SessionService(
      * @return the operation that ends the session through the sessions API, for the caller to enqueue.
      */
     private fun endSession(): UpdateSessionOperation? {
+        val sessionStartsBeforeRead = sessionStarts
         // A binder call, so made before taking the lock.
         val killedFocusExits = killedFocusExits()
         // Locked with handleSplit, which runs on the serial IO lane, so only one of them ends the session.
@@ -315,7 +320,8 @@ internal class SessionService(
                 // Defensive: if bootstrap() has not run yet, there is no session state to end.
                 // This can happen when SyncJobService races with
                 // an in-flight initWithContext that has not yet reached bootstrapServices().
-                val session = this.session?.takeIf { it.isValid } ?: return null
+                // A focus can also have started the next session during the read.
+                val session = this.session?.takeIf { it.isValid && sessionStarts == sessionStartsBeforeRead } ?: return null
                 recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
                 Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
@@ -396,6 +402,7 @@ internal class SessionService(
             // As the old session was made inactive, we need to create a new session
             shouldFireOnSubscribe = firedOnSubscribe
             session.sessionId = UUID.randomUUID().toString()
+            sessionStarts++
             session.startTime = focusTimeMs
             startNextSession(session, focusTimeMs, focusElapsedMs, directAttributionId)
             session.isValid = true
