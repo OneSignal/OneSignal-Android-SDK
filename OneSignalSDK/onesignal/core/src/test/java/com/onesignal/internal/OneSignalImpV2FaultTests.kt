@@ -209,7 +209,17 @@ class OneSignalImpV2FaultTests : FunSpec({
     test("held settings survive a failed init and are applied to the real manager when the retry succeeds") {
         // Core tests ship the Misconfigured managers, whose setters throw; that throw is the proof the
         // held value reached the real setter, and the replay must survive it.
-        val context = getApplicationContext<Context>()
+        // A previous test can flush its app id back into the shared file after afterAny clears it.
+        val base = getApplicationContext<Context>()
+        val storeName = "onesignal-fault-held-settings"
+        base.getSharedPreferences(storeName, Context.MODE_PRIVATE).edit().clear().commit()
+        val context =
+            object : ContextWrapper(base) {
+                override fun getSharedPreferences(
+                    name: String,
+                    mode: Int,
+                ): SharedPreferences = base.getSharedPreferences(storeName, mode)
+            }
         val os = quietOneSignal()
         os.inAppMessages.paused = true
         os.location.isShared = true

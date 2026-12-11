@@ -103,7 +103,7 @@ class MainApplication : MultiDexApplication() {
         OneSignal.Notifications.addClickListener(object : INotificationClickListener {
             override fun onClick(event: INotificationClickEvent) {
                 val notification = event.notification
-                DemoLog.show("Notification click: ${notification.notificationId} ${notification.title.orEmpty()}")
+                DemoLog.show("Notif click: ${notification.notificationId} ${notification.title.orEmpty()}")
                 
                 // uncomment to see the full event object
                 // DemoLog.d("Event: ${event.toJSONObject()}")
@@ -113,7 +113,7 @@ class MainApplication : MultiDexApplication() {
         OneSignal.Notifications.addForegroundLifecycleListener(object : INotificationLifecycleListener {
             override fun onWillDisplay(event: INotificationWillDisplayEvent) {
                 val notification: IDisplayableNotification = event.notification
-                DemoLog.show("Notification foregroundWillDisplay: ${notification.notificationId} ${notification.title.orEmpty()}")
+                DemoLog.show("Notif willDisplay: ${notification.notificationId} ${notification.title.orEmpty()}")
 
                 // Prevent OneSignal from displaying the notification immediately on return.
                 // Spin up a new thread to mimic some asynchronous behavior.

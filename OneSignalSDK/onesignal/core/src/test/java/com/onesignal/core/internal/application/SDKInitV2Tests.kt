@@ -8,6 +8,7 @@ import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.IUserJwtInvalidatedListener
 import com.onesignal.common.AndroidUtils
 import com.onesignal.common.threading.OneSignalDispatchers
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys.PREFS_LEGACY_APP_ID
@@ -352,6 +353,7 @@ class SDKInitV2Tests : FunSpec({
     test("a consent change made after init applied the stored values is not lost") {
         val context = IsolatedPrefsContext(getApplicationContext())
         val os = OneSignalImpV2()
+        os.consentRequired = true
         os.consentGiven = false
         os.initWithContext(context, "appId")
         waitForInitialization(os)
@@ -369,7 +371,8 @@ class SDKInitV2Tests : FunSpec({
         state.set(os.gate, InitState.SUCCESS)
 
         os.consentGiven shouldBe true
-        forced.get(repo) shouldBe true
+        os.getService(ConfigModelStore::class.java).model.consentGiven shouldBe true
+        forced.get(repo) shouldBe false
     }
 
     test("cancelling initWithContextSuspend before init runs does not leave init stuck in progress") {

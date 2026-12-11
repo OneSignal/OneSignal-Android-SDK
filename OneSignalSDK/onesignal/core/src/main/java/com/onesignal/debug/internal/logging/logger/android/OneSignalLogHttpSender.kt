@@ -10,11 +10,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Android [ILogHttpSender] backed by [HttpURLConnection]. Request and response diagnostics go
- * through [logger] only when [isDiagnosticsEnabled], so production stays quiet.
+ * Android [ILogHttpSender] backed by [HttpURLConnection]. Requests bypass HttpClient, so this
+ * sender checks [isConsentMissing] itself. Request and response diagnostics go through [logger]
+ * only when [isDiagnosticsEnabled], so production stays quiet.
  */
 internal class OneSignalLogHttpSender(
     private val logger: ILogger,
+    private val isConsentMissing: () -> Boolean,
     private val isDiagnosticsEnabled: () -> Boolean = { false },
 ) : ILogHttpSender {
     companion object {
@@ -23,11 +25,16 @@ internal class OneSignalLogHttpSender(
         private const val HTTP_OK_MIN = 200
         private const val HTTP_OK_MAX = 299
         private const val MAX_LOGGED_BODY_CHARS = 500
+
+        // The shared KMP retry policy treats -2 as permanent so it drops a refused log batch after
+        // one try, and the KMP crash uploader leaves the report file on disk for a later launch.
+        private const val CONSENT_MISSING_STATUS_CODE = -2
     }
 
     @Suppress("TooGenericExceptionCaught")
     override suspend fun send(request: LogHttpRequest): LogHttpResponse =
         withContext(Dispatchers.IO) {
+            if (isConsentMissing()) return@withContext refusedForConsent(request)
             var connection: HttpURLConnection? = null
             try {
                 connection = (URL(request.url).openConnection() as HttpURLConnection).apply {
@@ -67,4 +74,11 @@ internal class OneSignalLogHttpSender(
                 connection?.disconnect()
             }
         }
+
+    private fun refusedForConsent(request: LogHttpRequest): LogHttpResponse {
+        if (isDiagnosticsEnabled()) {
+            logger.debug("OneSignalLogHttpSender: POST ${request.url} not sent, privacy consent is required and not given")
+        }
+        return LogHttpResponse(success = false, statusCode = CONSENT_MISSING_STATUS_CODE)
+    }
 }

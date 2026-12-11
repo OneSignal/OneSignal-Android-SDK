@@ -59,6 +59,7 @@ internal class BackgroundManager(
     private val _time: ITime,
     private val _backgroundServices: List<(IBackgroundService)>,
 ) : IApplicationLifecycleHandler, IBackgroundManager, IStartableService {
+    private val _orderedBackgroundServices = _backgroundServices.sortedBy { it.backgroundRunOrder }
     override var needsJobReschedule = false
 
     private val lock = Any()
@@ -80,6 +81,12 @@ internal class BackgroundManager(
 
     override fun onUnfocused() {
         runOnSerialIO { scheduleBackground() }
+    }
+
+    override fun requestBackgroundSchedule() {
+        runOnSerialIO {
+            if (!_applicationService.isInForeground) scheduleBackground()
+        }
     }
 
     private fun scheduleBackground() {
@@ -116,7 +123,7 @@ internal class BackgroundManager(
                 launch(Dispatchers.Unconfined) {
                     synchronized(lock) { nextScheduledSyncTimeMs = 0L }
 
-                    for (backgroundService in _backgroundServices) {
+                    for (backgroundService in _orderedBackgroundServices) {
                         backgroundService.backgroundRun()
                     }
 

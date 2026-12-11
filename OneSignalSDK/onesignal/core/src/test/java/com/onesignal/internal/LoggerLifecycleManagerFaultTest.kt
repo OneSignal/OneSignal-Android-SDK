@@ -74,6 +74,8 @@ class LoggerLifecycleManagerFaultTest : FunSpec({
         LoggerLifecycleManager(
             context = context,
             featureManagerProvider = { featureManager },
+            consentRequired = { null },
+            consentGiven = { null },
             platformProviderFactory = { _, _ -> platformProvider() },
             logger = mockk<ILogger>(relaxed = true),
             fileStoreFactory = { mockk<ILogFileStore>(relaxed = true) },

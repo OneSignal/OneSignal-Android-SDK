@@ -6,13 +6,21 @@ import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.IOneSignal
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.operations.IOperationRepo
+import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_ATTEMPTED
+import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_BLOCKED_BY_CONSENT
+import com.onesignal.debug.internal.logging.logger.android.unreachableLogRequest
+import com.onesignal.internal.LoggerLifecycleManager
 import com.onesignal.internal.OneSignalImp
 import com.onesignal.internal.OneSignalImpV2
+import com.onesignal.logger.ILogHttpSender
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.runBlocking
 
 /**
  * Runs the same scenario on the legacy and the never-crash implementation and compares what the app
@@ -164,6 +172,88 @@ class OneSignalImpParityTests : FunSpec({
             os.isInitialized shouldBe true
             os.appIdInConfig() shouldBe "cachedAppId"
             listOf(result, os.isInitialized, os.appIdInConfig())
+        }
+    }
+
+    fun IOneSignal.queueWasForced(arm: Boolean = false): Boolean {
+        val repo = (this as IServiceProvider).getService(IOperationRepo::class.java) as OperationRepo
+        val forced = OperationRepo::class.java.getDeclaredField("forcedDuringExecute").apply { isAccessible = true }
+        return synchronized(repo.queue) {
+            if (arm) forced.set(repo, false)
+            forced.get(repo) as Boolean
+        }
+    }
+
+    test("giving consent through the property does not force the operation queue") {
+        parity { os, context ->
+            // Require consent so init skips the params fetch and no HYDRATE
+            // races to force the queue.
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+            os.queueWasForced(arm = true)
+
+            os.consentGiven = true
+
+            val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced()) shouldBe listOf(true, true, false)
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced())
+        }
+    }
+
+    test("giving consent through the suspend setter does not force the operation queue") {
+        parity { os, context ->
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+            os.queueWasForced(arm = true)
+
+            runBlocking { os.setConsentGiven(true) }
+
+            val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced()) shouldBe listOf(true, true, false)
+            listOf(os.consentGiven, model.consentGiven, os.queueWasForced())
+        }
+    }
+
+    fun IOneSignal.logSendStatus(): Int {
+        val manager = javaClass.getDeclaredField("observabilityManager").apply { isAccessible = true }.get(this)
+        val sender =
+            LoggerLifecycleManager::class.java.getDeclaredField("httpSender").apply { isAccessible = true }.get(manager)
+        return runBlocking { (sender as ILogHttpSender).send(unreachableLogRequest()).statusCode }
+    }
+
+    test("the log sender follows the privacy consent held in the config model after init") {
+        parity { os, context ->
+            os.consentRequired = true
+            os.initWithContext(context, "appId")
+            os.awaitInit() shouldBe true
+
+            val beforeConsent = os.logSendStatus()
+            os.consentGiven = true
+            val afterConsent = os.logSendStatus()
+            os.consentGiven = false
+            val afterWithdrawal = os.logSendStatus()
+
+            listOf(beforeConsent, afterConsent, afterWithdrawal) shouldBe
+                listOf(LOG_SEND_BLOCKED_BY_CONSENT, LOG_SEND_ATTEMPTED, LOG_SEND_BLOCKED_BY_CONSENT)
+            listOf(beforeConsent, afterConsent, afterWithdrawal)
+        }
+    }
+
+    test("the log sender follows privacy consent set before init has copied it into the model") {
+        parity { os, context ->
+            os.consentRequired = true
+            // Passing null appId stops init after building the logger and
+            // before copying consent to the model.
+            runBlocking { os.initWithContextSuspend(IsolatedPrefsContext(context), null) } shouldBe false
+
+            val beforeConsent = os.logSendStatus()
+            os.consentGiven = true
+            val afterConsent = os.logSendStatus()
+
+            listOf(beforeConsent, afterConsent) shouldBe listOf(LOG_SEND_BLOCKED_BY_CONSENT, LOG_SEND_ATTEMPTED)
+            listOf(beforeConsent, afterConsent)
         }
     }
 })

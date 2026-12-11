@@ -2,6 +2,7 @@ package com.onesignal.notifications.internal.display
 
 import androidx.core.app.NotificationCompat
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
+import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.AndroidMockHelper
@@ -34,6 +35,7 @@ class NotificationDisplayBuilderTests : FunSpec({
         val builder = NotificationDisplayBuilder(
             AndroidMockHelper.applicationService(),
             channelManager,
+            MockHelper.configModelStore(),
         )
 
         val payload = JSONObject()
@@ -98,5 +100,57 @@ class NotificationDisplayBuilderTests : FunSpec({
     test("regression - pri 9 must not map to PRIORITY_HIGH") {
         buildNotificationPriority(9) shouldBe NotificationCompat.PRIORITY_MAX
         buildNotificationPriority(9) shouldNotBe NotificationCompat.PRIORITY_HIGH
+    }
+
+    fun buildWithRemoteImages(
+        server: RecordingImageServer,
+        configure: (ConfigModel) -> Unit,
+    ): NotificationDisplayBuilder.OneSignalNotificationBuilder {
+        val channelManager = mockk<INotificationChannelManager>()
+        every { channelManager.createNotificationChannel(any()) } returns "test_channel"
+        val builder =
+            NotificationDisplayBuilder(
+                AndroidMockHelper.applicationService(),
+                channelManager,
+                MockHelper.configModelStore(configure),
+            )
+        val payload =
+            JSONObject()
+                .put("alert", "test")
+                .put("custom", JSONObject().put("i", "test-id"))
+                .put("licon", server.url("large.png"))
+                .put("bicon", server.url("big.png"))
+
+        return builder.getBaseOneSignalNotificationBuilder(NotificationGenerationJob(payload, MockHelper.time(1111)))
+    }
+
+    test("the large icon and the big picture are downloaded when consent is not required") {
+        RecordingImageServer().use { server ->
+            buildWithRemoteImages(server) {}
+
+            server.requests shouldBe listOf("GET /large.png HTTP/1.1", "GET /big.png HTTP/1.1")
+        }
+    }
+
+    test("no image is downloaded while consent is required and not given, and the notification is still built") {
+        RecordingImageServer().use { server ->
+            val result = buildWithRemoteImages(server) { it.consentRequired = true }
+
+            server.requests shouldBe emptyList()
+            val notification = result.compatBuilder!!.build()
+            notification.extras.getCharSequence(NotificationCompat.EXTRA_TEXT).toString() shouldBe "test"
+            result.channelId shouldBe "test_channel"
+        }
+    }
+
+    test("images are downloaded again once consent is given") {
+        RecordingImageServer().use { server ->
+            buildWithRemoteImages(server) {
+                it.consentRequired = true
+                it.consentGiven = true
+            }
+
+            server.requests shouldBe listOf("GET /large.png HTTP/1.1", "GET /big.png HTTP/1.1")
+        }
     }
 })

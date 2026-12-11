@@ -2,6 +2,7 @@ package com.onesignal.debug.internal.crash
 
 import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.core.internal.application.IApplicationService
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.features.IFeatureManager
 import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.debug.internal.logging.Logging
@@ -24,6 +25,7 @@ import kotlin.coroutines.cancellation.CancellationException
 internal class OneSignalCrashUploaderWrapper(
     private val applicationService: IApplicationService,
     private val featureManager: IFeatureManager,
+    private val configModelStore: ConfigModelStore,
 ) : IStartableService {
     @Suppress("TooGenericExceptionCaught")
     override fun start() {
@@ -53,7 +55,11 @@ internal class OneSignalCrashUploaderWrapper(
     private suspend fun runUploadPass() {
         val platformProvider = createAndroidLoggerPlatformProvider(applicationService.appContext) { featureManager }
         val logger = AndroidLogger()
-        val httpSender = OneSignalLogHttpSender(logger) { platformProvider.isExporterLoggingEnabled }
+        // StartupService starts this pass after init applies consent to configModelStore.
+        val httpSender =
+            OneSignalLogHttpSender(logger, { configModelStore.model.isAwaitingConsent }) {
+                platformProvider.isExporterLoggingEnabled
+            }
         val remote = LoggerFactory.createRemoteTelemetry(platformProvider, httpSender)
         try {
             val fileStore = FileLogStore(platformProvider.crashStoragePath)

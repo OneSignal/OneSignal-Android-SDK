@@ -9,6 +9,7 @@ import com.onesignal.IUserJwtInvalidatedListener
 import com.onesignal.OneSignal
 import com.onesignal.UserJwtInvalidatedEvent
 import com.onesignal.notifications.IPermissionObserver
+import com.onesignal.example.data.model.CompositeLoginRequest
 import com.onesignal.example.data.model.NotificationExtensionOptions
 import com.onesignal.example.data.model.NotificationType
 import com.onesignal.example.data.repository.OneSignalRepository
@@ -93,8 +94,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
     val notificationExtensionOptions: LiveData<NotificationExtensionOptions> = _notificationExtensionOptions
 
     // Identity Verification toggle (demo app only, controls alias used for API calls)
-    private val _useIdentityVerification = MutableLiveData<Boolean>()
-    val useIdentityVerification: LiveData<Boolean> = _useIdentityVerification
 
     // Loading state
     private val _isLoading = MutableLiveData<Boolean>()
@@ -156,7 +155,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
         _privacyConsentGiven.value = repository.getPrivacyConsent()
         _inAppMessagesPaused.value = repository.isInAppMessagesPaused()
         _locationShared.value = repository.isLocationShared()
-        _useIdentityVerification.value = SharedPreferenceUtil.getCachedIdentityVerification(context)
         _notificationExtensionOptions.value = SharedPreferenceUtil.getNotificationExtensionOptions(context)
         _language.value = SharedPreferenceUtil.getCachedLanguage(context)
 
@@ -178,16 +176,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
     
     fun fetchUserDataFromApi() {
         val requestId = ++fetchRequestSequence
-        val useIV = _useIdentityVerification.value == true
+        // Apps with identity verification reject unauthenticated lookups, and a logged-in
+        // user there always has a JWT, so a cached token selects the signed lookup.
+        val externalId = _externalUserId.value
+        val jwt = if (externalId.isNullOrEmpty()) null else SharedPreferenceUtil.getCachedJwtToken(getApplication())?.takeIf { it.isNotBlank() }
         val aliasLabel: String
         val aliasValue: String
 
-        if (useIV) {
-            val externalId = _externalUserId.value
-            if (externalId.isNullOrEmpty()) {
-                _isLoading.value = false
-                return
-            }
+        if (externalId != null && jwt != null) {
             aliasLabel = "external_id"
             aliasValue = externalId
         } else {
@@ -199,8 +195,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
             aliasLabel = "onesignal_id"
             aliasValue = onesignalId
         }
-
-        val jwt = if (useIV) SharedPreferenceUtil.getCachedJwtToken(getApplication()) else null
 
         _isLoading.value = true
         viewModelScope.launch(Dispatchers.IO) {
@@ -302,38 +296,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
         }
     }
 
-    fun loginUserWithProfile(
-        externalUserId: String,
-        email: String?,
-        sms: String?,
-        jwtToken: String? = null,
-        emailEnabled: Boolean? = null,
-        smsEnabled: Boolean? = null,
-    ) {
+    fun loginUserWithProfile(request: CompositeLoginRequest) {
+        val context = getApplication<Application>()
+        val externalUserId = request.externalId
+        val previousExternalUserId = _externalUserId.value
+        val previousJwt = SharedPreferenceUtil.getCachedJwtToken(context)
+
+        // This login returns only after the user switch, so onUserStateChange fetches before it does.
+        // Cache the new identity first so that fetch signs as the new user.
+        SharedPreferenceUtil.cacheUserExternalUserId(context, externalUserId)
+        SharedPreferenceUtil.cacheJwtToken(context, request.jwt)
+        _externalUserId.value = externalUserId
+        resetLanguagePicker()
+        aliasesList.clear()
+        tagsList.clear()
+        emailsList.clear()
+        smsNumbersList.clear()
+        triggersList.clear()
+        refreshAliases()
+        refreshTags()
+        refreshEmails()
+        refreshSmsNumbers()
+        refreshTriggers()
         _isLoading.value = true
+
         viewModelScope.launch(Dispatchers.IO) {
-            val result =
-                repository.loginUserWithProfile(externalUserId, email, sms, jwtToken, emailEnabled, smsEnabled)
+            val result = repository.loginUserWithProfile(request)
             withContext(Dispatchers.Main) {
-                if (result.isSuccess) {
-                    SharedPreferenceUtil.cacheUserExternalUserId(getApplication(), externalUserId)
-                    SharedPreferenceUtil.cacheJwtToken(getApplication(), jwtToken)
-                    _externalUserId.value = externalUserId
-                    resetLanguagePicker()
-                    aliasesList.clear()
-                    emailsList.clear()
-                    smsNumbersList.clear()
-                    triggersList.clear()
-                    refreshAliases()
-                    refreshEmails()
-                    refreshSmsNumbers()
-                    refreshTriggers()
-                    loadExistingTags()
-                    refreshPushSubscription()
-                } else {
+                if (!result.isSuccess) {
                     DemoLog.e("Composite login failed: ${result.error}")
+                    if (OneSignal.User.externalId != externalUserId) {
+                        SharedPreferenceUtil.cacheUserExternalUserId(context, previousExternalUserId.orEmpty())
+                        SharedPreferenceUtil.cacheJwtToken(context, previousJwt)
+                        _externalUserId.value = previousExternalUserId
+                    }
                 }
-                _isLoading.value = false
+                refreshPushSubscription()
+                // Supersedes the observer's fetch, and covers a login that didn't switch users.
+                fetchUserDataFromApi()
             }
         }
     }
@@ -344,6 +344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
             withContext(Dispatchers.Main) {
                 SharedPreferenceUtil.cacheJwtToken(getApplication(), jwtToken)
                 DemoLog.i("Updated JWT for: $externalUserId")
+                fetchUserDataFromApi()
             }
         }
     }
@@ -354,6 +355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
             repository.logoutUser()
             withContext(Dispatchers.Main) {
                 SharedPreferenceUtil.cacheUserExternalUserId(getApplication(), "")
+                SharedPreferenceUtil.cacheJwtToken(getApplication(), null)
                 _externalUserId.value = null
                 resetLanguagePicker()
                 loadExistingAliases()
@@ -368,12 +370,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
                 refreshTriggers()
             }
         }
-    }
-
-    fun setUseIdentityVerification(enabled: Boolean) {
-        SharedPreferenceUtil.cacheIdentityVerification(getApplication(), enabled)
-        _useIdentityVerification.value = enabled
-        DemoLog.i(if (enabled) "Identity verification enabled" else "Identity verification disabled")
     }
 
     fun setLanguage(language: String) {
@@ -774,7 +770,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), I
     private fun String?.orNullText(): String = if (isNullOrEmpty()) "null" else this
 
     override fun onUserJwtInvalidated(event: UserJwtInvalidatedEvent) {
-        DemoLog.w("JWT invalidated for externalId: ${event.externalId}")
+        DemoLog.w("JWT invalidated: ${event.externalId}")
     }
 
     override fun onCleared() {

@@ -32,6 +32,7 @@ import kotlin.math.ceil
 import kotlin.math.min
 
 internal const val HTTP_SDK_VERSION_HEADER_KEY = "SDK-Version"
+internal const val HTTP_API_METHOD_HEADER_KEY = "OneSignal-API-Method"
 internal val HTTP_SDK_VERSION_HEADER_VALUE = "onesignal/android/${OneSignalUtils.sdkVersion}"
 
 internal class HttpClient(
@@ -84,10 +85,9 @@ internal class HttpClient(
         timeout: Int,
         headers: OptionalHeaders?,
     ): HttpResponse {
-        // If privacy consent is required but not yet given, any non-GET request should be blocked.
-        if (method != null && _configModelStore.model.consentRequired == true && _configModelStore.model.consentGiven != true) {
+        if (_configModelStore.model.isAwaitingConsent) {
             Logging.warn(
-                "$method `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
+                "${method ?: "GET"} `$url` was called before the user provided privacy consent. Your application is set to require the user's privacy consent before the OneSignal SDK can be initialized. Please ensure the user has provided consent before calling this method. You can check the latest OneSignal consent status by calling OneSignal.privacyConsent",
             )
             return HttpResponse(0, null, null)
         }
@@ -118,6 +118,14 @@ internal class HttpClient(
 
         val job =
             launchOnIO {
+                // makeRequest checked consent before the Retry-After wait and the wait for an
+                // IO thread, and consent can be withdrawn during either.
+                if (_configModelStore.model.isAwaitingConsent) {
+                    Logging.debug("HttpClient: ${method ?: "GET"} $url not sent, privacy consent was withdrawn while it waited")
+                    retVal = HttpResponse(0, null, null)
+                    return@launchOnIO
+                }
+
                 var httpResponse = -1
                 var con: HttpURLConnection? = null
 
@@ -179,11 +187,11 @@ internal class HttpClient(
                     // wire; `setRequestProperty` after that point either throws IllegalStateException
                     // or is silently dropped, depending on the HttpURLConnection implementation.
 
-                    if (headers?.cacheKey != null) {
+                    headers?.cacheKey?.let { cacheKey ->
                         val eTag =
                             _prefs.getString(
                                 PreferenceStores.ONESIGNAL,
-                                PreferenceOneSignalKeys.PREFS_OS_ETAG_PREFIX + headers.cacheKey,
+                                PreferenceOneSignalKeys.PREFS_OS_ETAG_PREFIX + cacheKey,
                             )
                         if (eTag != null) {
                             con.setRequestProperty("If-None-Match", eTag)
@@ -191,20 +199,24 @@ internal class HttpClient(
                         }
                     }
 
-                    if (headers?.rywToken != null) {
-                        con.setRequestProperty("OneSignal-RYW-Token", headers.rywToken.toString())
+                    headers?.rywToken?.let {
+                        con.setRequestProperty("OneSignal-RYW-Token", it)
                     }
 
-                    if (headers?.retryCount != null) {
-                        con.setRequestProperty("Onesignal-Retry-Count", headers.retryCount.toString())
+                    headers?.retryCount?.let {
+                        con.setRequestProperty("Onesignal-Retry-Count", it.toString())
                     }
 
-                    if (headers?.sessionDuration != null) {
-                        con.setRequestProperty("OneSignal-Session-Duration", headers.sessionDuration.toString())
+                    headers?.sessionDuration?.let {
+                        con.setRequestProperty("OneSignal-Session-Duration", it.toString())
                     }
 
-                    if (headers?.jwt != null) {
-                        con.setRequestProperty("Authorization", "Bearer ${headers.jwt}")
+                    headers?.jwt?.let {
+                        con.setRequestProperty("Authorization", "Bearer $it")
+                    }
+
+                    headers?.apiMethod?.let {
+                        con.setRequestProperty(HTTP_API_METHOD_HEADER_KEY, it)
                     }
 
                     logHTTPSent(con.requestMethod, con.url, jsonBody, con.requestProperties)

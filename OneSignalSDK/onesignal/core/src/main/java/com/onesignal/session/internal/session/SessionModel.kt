@@ -57,13 +57,19 @@ class SessionModel : Model() {
         }
 
     /**
-     * When this app was last unfocused, in Unix time milliseconds. Null until the first unfocus.
+     * When this app was last unfocused, in Unix time milliseconds. Null when unknown or after a focus.
+     * Wall time, not elapsedRealtime, so it survives process death.
      */
     var unfocusTime: Long?
         get() = getOptLongProperty(::unfocusTime.name)
         set(value) {
             setOptLongProperty(::unfocusTime.name, value)
         }
+
+    internal fun isFocusTimeoutPending(
+        nowMs: Long,
+        timeoutMs: Long,
+    ): Boolean = unfocusTime?.let { nowMs - it < timeoutMs } == true
 
     /**
      * How long this session has spent as active, in milliseconds.

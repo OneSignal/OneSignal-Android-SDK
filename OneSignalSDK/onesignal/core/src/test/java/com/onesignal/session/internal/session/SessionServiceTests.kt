@@ -203,6 +203,11 @@ private class Mocks(
     val heartbeats get() = durationUpdates.filter { it !in flushed }
     val checkpoints get() = durationUpdates.filter { it in flushed }
 
+    /** Moves the wall clock past the focus timeout, as when SyncJob ends a backgrounded session. */
+    fun passFocusTimeout() {
+        currentTime += configModelStore.model.sessionFocusTimeout
+    }
+
     fun advanceTime(ms: Long) {
         heartbeatScope.advanceTimeBy(ms)
         heartbeatScope.runCurrent()
@@ -354,6 +359,43 @@ class SessionServiceTests : FunSpec({
         verify(exactly = 1) { mocks.spyCallback.onSessionEnded(activeDuration, false) }
     }
 
+    test("background run before the focus timeout keeps the session and reschedules for the remainder") {
+        // Given
+        val mocks = Mocks()
+        mocks.currentTime = 100_000L
+        val sessionService = mocks.sessionService
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = true }
+        sessionService.bootstrap()
+        sessionService.start()
+        sessionService.onUnfocused()
+
+        // When: SyncJob fires early because an op is queued
+        mocks.currentTime += 5_000L
+        sessionService.backgroundRun()
+
+        // Then
+        sessionModelStore.model.isValid shouldBe true
+        sessionService.scheduleBackgroundRunIn shouldBe 25_000L
+    }
+
+    test("background run after the focus timeout ends the session") {
+        // Given
+        val mocks = Mocks()
+        mocks.currentTime = 100_000L
+        val sessionService = mocks.sessionService
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = true }
+        sessionService.bootstrap()
+        sessionService.start()
+        sessionService.onUnfocused()
+
+        // When
+        mocks.currentTime += 30_000L
+        sessionService.backgroundRun()
+
+        // Then
+        sessionModelStore.model.isValid shouldBe false
+    }
+
     test("do not trigger onSessionEnd if session is not active") {
         // Given
         val mocks = Mocks()
@@ -492,6 +534,7 @@ class SessionServiceTests : FunSpec({
         mocks.configModelStore.model.appId = "other-app-id"
         mocks.advanceTime(10 * MINUTE_MS)
         sessionService.onUnfocused()
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -636,6 +679,7 @@ class SessionServiceTests : FunSpec({
 
         // When
         sessionService.onUnfocused()
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
         sessionService.onFocus(false)
 
@@ -674,6 +718,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
         sessionService.onFocus(false)
 
@@ -918,6 +963,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -965,6 +1011,7 @@ class SessionServiceTests : FunSpec({
         sessionModelStore.model.isCreateHeld shouldBe true
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1086,6 +1133,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1113,6 +1161,7 @@ class SessionServiceTests : FunSpec({
         sessionService.subscribe(mocks.spyCallback)
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1166,6 +1215,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1188,6 +1238,7 @@ class SessionServiceTests : FunSpec({
             sessionService.ioDispatcher = StandardTestDispatcher(testScheduler)
 
             // When
+            mocks.passFocusTimeout()
             sessionService.backgroundRun()
 
             // Then
@@ -1268,6 +1319,7 @@ class SessionServiceTests : FunSpec({
         mocks.sessionsApiEnabled = true
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1289,6 +1341,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -1757,6 +1810,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
         mocks.isInForeground = false
         mocks.processExits += CURRENT_PID to unfocusTime + 60 * MINUTE_MS
+        mocks.currentTime += 120 * MINUTE_MS
 
         // When
         sessionService.backgroundRun()
@@ -1874,6 +1928,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onFocus(false)
         mocks.advanceTime(HEARTBEAT_MS)
         sessionService.onUnfocused()
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
         mocks.enqueued.clear()
 
@@ -1976,6 +2031,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -2206,6 +2262,7 @@ class SessionServiceTests : FunSpec({
         sessionService.onUnfocused()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then
@@ -2509,6 +2566,7 @@ class SessionServiceTests : FunSpec({
         mocks.enqueued.clear()
 
         // When
+        mocks.passFocusTimeout()
         sessionService.backgroundRun()
 
         // Then

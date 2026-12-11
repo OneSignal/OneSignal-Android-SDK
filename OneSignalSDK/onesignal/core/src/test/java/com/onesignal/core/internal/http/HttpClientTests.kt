@@ -4,6 +4,7 @@ import com.onesignal.common.OneSignalUtils
 import com.onesignal.core.internal.device.IFidEnv
 import com.onesignal.core.internal.device.impl.HTTP_FID_ENV_HEADER_KEY
 import com.onesignal.core.internal.device.impl.InstallIdService
+import com.onesignal.core.internal.http.impl.HTTP_API_METHOD_HEADER_KEY
 import com.onesignal.core.internal.http.impl.HttpClient
 import com.onesignal.core.internal.http.impl.OptionalHeaders
 import com.onesignal.core.internal.time.ITime
@@ -19,6 +20,8 @@ import io.kotest.matchers.types.beInstanceOf
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
@@ -339,6 +342,16 @@ class HttpClientTests : FunSpec({
         }
     }
 
+    test("API method header is set only when OptionalHeaders.apiMethod is provided") {
+        val mocks = Mocks()
+
+        mocks.httpClient.post("URL", JSONObject(), OptionalHeaders(apiMethod = "login_with_profile"))
+        mocks.httpClient.post("URL", JSONObject())
+
+        mocks.factory.connections[0].getRequestProperty(HTTP_API_METHOD_HEADER_KEY) shouldBe "login_with_profile"
+        mocks.factory.connections[1].getRequestProperty(HTTP_API_METHOD_HEADER_KEY) shouldBe null
+    }
+
     test("Authorization header is NOT set when OptionalHeaders.jwt is null") {
         // Given
         val mocks = Mocks()
@@ -376,6 +389,88 @@ class HttpClientTests : FunSpec({
         mocks.httpClient.get("URL")
 
         mocks.factory.connections.last().getRequestProperty(HTTP_FID_ENV_HEADER_KEY) shouldBe null
+    }
+
+    test("no method opens a connection while consent is required and not given") {
+        val mocks = Mocks()
+        mocks.response.status = 200
+        mocks.response.responseBody = "{}"
+        mocks.mockConfigModel.model.consentRequired = true
+
+        val responses =
+            listOf(
+                mocks.httpClient.get("URL"),
+                mocks.httpClient.delete("URL"),
+                mocks.httpClient.patch("URL", JSONObject()),
+                mocks.httpClient.post("URL", JSONObject()),
+                mocks.httpClient.put("URL", JSONObject()),
+            )
+
+        mocks.factory.connections.size shouldBe 0
+        responses.map { it.statusCode } shouldBe listOf(0, 0, 0, 0, 0)
+        responses.map { it.payload } shouldBe listOf(null, null, null, null, null)
+        responses.map { it.throwable } shouldBe listOf(null, null, null, null, null)
+    }
+
+    test("a GET is refused after consent is withdrawn and allowed again once it is given back") {
+        val mocks = Mocks()
+        mocks.response.status = 200
+        mocks.response.responseBody = "{}"
+        mocks.mockConfigModel.model.consentRequired = true
+        mocks.mockConfigModel.model.consentGiven = true
+
+        val whileGiven = mocks.httpClient.get("URL")
+        mocks.mockConfigModel.model.consentGiven = false
+        val afterWithdrawal = mocks.httpClient.get("URL")
+        mocks.mockConfigModel.model.consentGiven = true
+        val afterGrant = mocks.httpClient.get("URL")
+
+        listOf(whileGiven.statusCode, afterWithdrawal.statusCode, afterGrant.statusCode) shouldBe listOf(200, 0, 200)
+        mocks.factory.connections.size shouldBe 2
+    }
+
+    // A request passes the consent check on entry and can then wait out a Retry-After for up to
+    // maxRetryAfter. A withdrawal during that wait used to be missed, so the request still went out.
+    test("a request that waited out a Retry-After is not sent when consent was withdrawn during the wait") {
+        val mocks = Mocks()
+        mocks.mockConfigModel.model.consentRequired = true
+        mocks.mockConfigModel.model.consentGiven = true
+
+        // Retry-After is read in whole seconds, so one second is the shortest wait there is.
+        val retryAfterResponse = MockHttpConnectionFactory.MockResponse()
+        retryAfterResponse.status = 429
+        retryAfterResponse.mockProps["Retry-After"] = "1"
+        retryAfterResponse.errorResponseBody = "{}"
+        mocks.factory.mockResponse = retryAfterResponse
+        mocks.httpClient.post("URL", JSONObject())
+
+        val okResponse = MockHttpConnectionFactory.MockResponse()
+        okResponse.status = 200
+        okResponse.responseBody = "{}"
+        mocks.factory.mockResponse = okResponse
+
+        val parked = async { mocks.httpClient.get("URL") }
+        delay(100)
+        mocks.mockConfigModel.model.consentGiven = false
+        val response = parked.await()
+
+        response.statusCode shouldBe 0
+        // Only the POST that set the Retry-After opened a connection.
+        mocks.factory.connections.size shouldBe 1
+    }
+
+    test("requests go out when consent is not required") {
+        val mocks = Mocks()
+        mocks.response.status = 200
+        mocks.response.responseBody = "{}"
+        mocks.mockConfigModel.model.consentGiven = false
+
+        val notRequiredUnset = mocks.httpClient.get("URL")
+        mocks.mockConfigModel.model.consentRequired = false
+        val notRequired = mocks.httpClient.post("URL", JSONObject())
+
+        listOf(notRequiredUnset.statusCode, notRequired.statusCode) shouldBe listOf(200, 200)
+        mocks.factory.connections.size shouldBe 2
     }
 })
 
