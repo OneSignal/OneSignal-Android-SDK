@@ -330,7 +330,8 @@ internal class SessionService(
                 // Defensive: if bootstrap() has not run yet, there is no session state to end.
                 // This can happen when SyncJobService races with
                 // an in-flight initWithContext that has not yet reached bootstrapServices().
-                // A focus can also have started the next session during the read.
+                // A focus can also have started the next session during the read. isValid is read first,
+                // since a focus counts the start before setting isValid.
                 val session = this.session?.takeIf { it.isValid && sessionStarts == sessionStartsBeforeRead } ?: return null
                 recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
