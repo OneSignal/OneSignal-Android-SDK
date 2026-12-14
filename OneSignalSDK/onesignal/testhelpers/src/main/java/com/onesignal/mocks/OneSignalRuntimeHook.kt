@@ -6,13 +6,12 @@ import io.mockk.coEvery
 import io.mockk.mockk
 
 /**
- * Stand-in for the process-wide SDK. Reflective: OneSignalRuntime is internal to :core.
- * OneSignal.getService is inline, so an object mock does not intercept initWithContext.
+ * Stand-in for the process-wide SDK. Reflective: the instance field is private.
+ * OneSignal.getService is inline, so an object mock does not intercept it.
  */
 object OneSignalRuntimeHook {
-    private val runtimeClass by lazy { Class.forName("com.onesignal.internal.OneSignalRuntime") }
-    private val instance by lazy { runtimeClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) }
-    private val sdkField by lazy { runtimeClass.getDeclaredField("sdk").apply { isAccessible = true } }
+    private val holderClass by lazy { Class.forName("com.onesignal.OneSignalKt") }
+    private val sdkField by lazy { holderClass.getDeclaredField("sdk").apply { isAccessible = true } }
 
     /** What the stand-in returns from `initWithContext`, for specs that drive init success. */
     var initResult: () -> Boolean = { false }
@@ -26,7 +25,7 @@ object OneSignalRuntimeHook {
         return fake
     }
 
-    fun publish(impl: IOneSignal?) = sdkField.set(instance, impl)
+    fun publish(impl: IOneSignal?) = sdkField.set(null, impl)
 
     fun clear() {
         initResult = { false }
