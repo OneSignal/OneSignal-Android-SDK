@@ -222,14 +222,16 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A re-run replays the original event, so a run that started while the
-          # PR was a draft would still see draft=true after it is marked ready.
-          # Read the PR's current draft state, falling back to the event's.
+          # A re-run replays the original event, so it would still see the draft
+          # state and base branch the PR had when the run started. Read the PR's
+          # current ones, falling back to the event's. A re-run still tests the
+          # merge commit built against the original base, which EVENT_BASE names.
+          EVENT_BASE=$TARGET_BRANCH
           if [ -n "$PR_NUMBER" ]; then
-            if LIVE_DRAFT=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft); then
-              IS_DRAFT=$LIVE_DRAFT
+            if LIVE_PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '"\(.draft) \(.base.ref)"'); then
+              read -r IS_DRAFT TARGET_BRANCH <<< "$LIVE_PR"
             else
-              echo "::warning::Could not read the current draft state of PR #$PR_NUMBER, so the check uses the one from the triggering event."
+              echo "::warning::Could not read the current state of PR #$PR_NUMBER, so the check uses the draft state and base branch from the triggering event."
             fi
           fi
           ENFORCE=false
@@ -256,6 +258,9 @@ jobs:
           fi
           MESSAGE="OneSignal-KMP-SDK is pinned to '$DESCRIBE', not a vX.Y.Z release tag, so the release publish would refuse it."
           MESSAGE="$MESSAGE Either run the Release workflow in OneSignal-KMP-SDK to tag this commit and bump the pin, or re-point the pin to an existing tag: git -C OneSignal-KMP-SDK fetch --tags && git -C OneSignal-KMP-SDK checkout vX.Y.Z && git add OneSignal-KMP-SDK"
+          if [ "$TARGET_BRANCH" != "$EVENT_BASE" ]; then
+            MESSAGE="$MESSAGE This run tested the merge with '$EVENT_BASE', the base when it started, so push a commit or update the branch to test the merge with '$TARGET_BRANCH'."
+          fi
           if [ "$ENFORCE" = "true" ]; then
             echo "::error::$MESSAGE"
             exit 1
