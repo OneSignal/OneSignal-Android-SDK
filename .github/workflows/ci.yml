@@ -219,14 +219,33 @@ jobs:
           # feature branch may pin a KMP branch tip until its PR into main.
           TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # A re-run replays the original event, so a run that started while the
+          # PR was a draft would still see draft=true after it is marked ready.
+          # Read the PR's current draft state, falling back to the event's.
+          if [ -n "$PR_NUMBER" ]; then
+            if LIVE_DRAFT=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft); then
+              IS_DRAFT=$LIVE_DRAFT
+            else
+              echo "::warning::Could not read the current draft state of PR #$PR_NUMBER, so the check uses the one from the triggering event."
+            fi
+          fi
           ENFORCE=false
           if [[ "$TARGET_BRANCH" == main || "$TARGET_BRANCH" == *-main ]] && [ "$IS_DRAFT" != "true" ]; then
             ENFORCE=true
           fi
           PIN=$(git rev-parse HEAD:OneSignal-KMP-SDK)
           # actions/checkout clones the submodule shallow and without tag refs.
-          git -C OneSignal-KMP-SDK fetch --tags --force
+          for ATTEMPT in 1 2; do
+            git -C OneSignal-KMP-SDK fetch --tags --force && break
+            if [ "$ATTEMPT" = 2 ]; then
+              echo "::error::Could not fetch the OneSignal-KMP-SDK tags, so the pin could not be checked. Re-run the job."
+              exit 1
+            fi
+            sleep 10
+          done
           # Same describe form and pattern as the Gradle gate. A bare tag passes,
           # while `v0.4.0-1-gee61d46` (one commit past a tag) or a bare SHA does not.
           DESCRIBE=$(git -C OneSignal-KMP-SDK describe --tags --always "$PIN")
@@ -236,7 +255,7 @@ jobs:
             exit 0
           fi
           MESSAGE="OneSignal-KMP-SDK is pinned to '$DESCRIBE', not a vX.Y.Z release tag, so the release publish would refuse it."
-          MESSAGE="$MESSAGE Either run the Release workflow in OneSignal-KMP-SDK to tag this commit and bump the pin, or re-point the pin to an existing tag: git -C OneSignal-KMP-SDK checkout vX.Y.Z && git add OneSignal-KMP-SDK"
+          MESSAGE="$MESSAGE Either run the Release workflow in OneSignal-KMP-SDK to tag this commit and bump the pin, or re-point the pin to an existing tag: git -C OneSignal-KMP-SDK fetch --tags && git -C OneSignal-KMP-SDK checkout vX.Y.Z && git add OneSignal-KMP-SDK"
           if [ "$ENFORCE" = "true" ]; then
             echo "::error::$MESSAGE"
             exit 1
