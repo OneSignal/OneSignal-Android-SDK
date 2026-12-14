@@ -213,10 +213,17 @@ jobs:
           submodules: true
       - name: "[Submodule] OneSignal-KMP-SDK is pinned to a release tag"
         env:
-          # Draft PRs cannot be merged, so a branch-tip pin only warns there. Every
-          # other run enforces, including the one when the PR is marked ready.
-          ENFORCE: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true }}
+          # The release publishes from main and the *-main release lines, so only
+          # runs that target them enforce: ready PRs into them, and pushes and
+          # manual runs on them. Drafts and feature branches only warn, since a
+          # feature branch may pin a KMP branch tip until its PR into main.
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
+          ENFORCE=false
+          if [[ "$TARGET_BRANCH" == main || "$TARGET_BRANCH" == *-main ]] && [ "$IS_DRAFT" != "true" ]; then
+            ENFORCE=true
+          fi
           PIN=$(git rev-parse HEAD:OneSignal-KMP-SDK)
           # actions/checkout clones the submodule shallow and without tag refs.
           git -C OneSignal-KMP-SDK fetch --tags --force
@@ -234,7 +241,12 @@ jobs:
             echo "::error::$MESSAGE"
             exit 1
           fi
-          echo "::warning::$MESSAGE This PR is a draft, so the check only warns."
+          if [ "$IS_DRAFT" = "true" ]; then
+            REASON="this PR is a draft"
+          else
+            REASON="'$TARGET_BRANCH' is not main or a *-main release branch"
+          fi
+          echo "::warning::$MESSAGE The check only warns because $REASON."
 
   # Keep the existing required check stable while the workloads run independently.
   build:

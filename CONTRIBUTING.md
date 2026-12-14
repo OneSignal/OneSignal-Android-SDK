@@ -68,7 +68,7 @@ flowchart TD
 
 The only manual actions in Flow B are **Run workflow** and **merge the bump PR**; everything in between is automated.
 
-CI guards the pointer. The `kmp-pin` job in `.github/workflows/ci.yml` fails when the submodule is not pinned exactly to a `vX.Y.Z` tag, since the release publish refuses an untagged pin. A draft PR only gets a warning, so you can pin to a KMP branch tip while its KMP PR is still open, then re-point to the tag before marking the Android PR ready for review. The Release workflow tags the head of the branch it runs on, so to tag a merged commit that is no longer KMP `main`'s tip, run it on a temporary branch created at that commit.
+CI guards the pointer. The `kmp-pin` job in `.github/workflows/ci.yml` fails when the submodule is not pinned exactly to a `vX.Y.Z` tag, since the release publish refuses an untagged pin. It only fails for a ready PR into main or a `*-main` release branch, or a push there. Drafts and PRs into feature branches get a warning, so they can pin a KMP branch tip while its KMP PR is still open. Re-point to the tag before the PR into main is marked ready for review. The Release workflow tags the head of the branch it runs on, so to tag a merged commit that is no longer KMP `main`'s tip, run it on a temporary branch created at that commit.
 
 ### Public API changes
 
