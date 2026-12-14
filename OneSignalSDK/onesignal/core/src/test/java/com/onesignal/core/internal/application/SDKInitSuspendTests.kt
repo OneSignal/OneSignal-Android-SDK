@@ -7,13 +7,13 @@ import com.onesignal.ErrorCode
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
-import com.onesignal.internal.OneSignalImpV2
+import com.onesignal.internal.OneSignalImp
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.runBlocking
 
 @RobolectricTest
-class SDKInitSuspendV2Tests : FunSpec({
+class SDKInitSuspendTests : FunSpec({
 
     beforeAny {
         Logging.logLevel = LogLevel.NONE
@@ -39,7 +39,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     test("initWithContextSuspend with appId returns true") {
         // Given
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             // When
@@ -54,7 +54,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     test("initWithContextSuspend with null appId fails when configModel has no appId") {
         // Fresh prefs files: other tests' background inits write the shared store, which made this flaky.
         val context = IsolatedPrefsContext(getApplicationContext())
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, null) shouldBe false
@@ -65,7 +65,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     test("initWithContextSuspend is idempotent") {
         // Given
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             // When
@@ -85,7 +85,7 @@ class SDKInitSuspendV2Tests : FunSpec({
 
     test("login after initWithContextSuspend switches to the external ID") {
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, "testAppId") shouldBe true
@@ -96,7 +96,7 @@ class SDKInitSuspendV2Tests : FunSpec({
 
     test("login with a JWT after initWithContextSuspend switches to the external ID") {
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, "testAppId") shouldBe true
@@ -107,7 +107,7 @@ class SDKInitSuspendV2Tests : FunSpec({
 
     test("logout after login returns to a device-scoped user") {
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, "testAppId") shouldBe true
@@ -119,7 +119,7 @@ class SDKInitSuspendV2Tests : FunSpec({
 
     test("the last of several logins wins") {
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, "testAppId") shouldBe true
@@ -132,7 +132,7 @@ class SDKInitSuspendV2Tests : FunSpec({
 
     test("login, logout, login ends on the second user") {
         val context = getApplicationContext<Context>()
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         runBlocking {
             os.initWithContextSuspend(context, "testAppId") shouldBe true
@@ -144,7 +144,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     }
 
     test("suspend login, logout and updateUserJwt are ignored without throwing when initWithContext is never called") {
-        val oneSignalImp = OneSignalImpV2()
+        val oneSignalImp = OneSignalImp()
 
         runBlocking {
             oneSignalImp.loginSuspend("testUser", null)
@@ -156,7 +156,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     }
 
     test("composite login returns NOT_INITIALIZED when initWithContext is never called") {
-        val oneSignalImp = OneSignalImpV2()
+        val oneSignalImp = OneSignalImp()
 
         val result = runBlocking { oneSignalImp.login("testUser", OneSignalUserProfile()) }
 
@@ -165,7 +165,7 @@ class SDKInitSuspendV2Tests : FunSpec({
     }
 
     test("suspend consent accessors work before initWithContext") {
-        val oneSignalImp = OneSignalImpV2()
+        val oneSignalImp = OneSignalImp()
 
         runBlocking {
             oneSignalImp.setConsentRequired(true)

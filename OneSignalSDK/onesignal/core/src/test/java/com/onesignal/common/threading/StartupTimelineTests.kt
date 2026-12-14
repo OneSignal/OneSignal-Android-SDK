@@ -9,7 +9,7 @@ import com.onesignal.debug.internal.crash.buildBackgroundBlockCrashData
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.InitGate
 import com.onesignal.internal.InitState
-import com.onesignal.internal.OneSignalImpV2
+import com.onesignal.internal.OneSignalImp
 import com.onesignal.internal.SdkOperation
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -175,7 +175,7 @@ class StartupTimelineTests : FunSpec({
         StartupTimeline.claimReport() shouldBe false
     }
 
-    test("a never-crash init attempt is timed from the gate and reported once") {
+    test("an init attempt is timed from the gate and reported once") {
         StartupTimeline.poolsChosen("lazy", "test")
         val gate = InitGate()
         val lines = CopyOnWriteArrayList<String>()
@@ -195,9 +195,9 @@ class StartupTimelineTests : FunSpec({
         lines[0] shouldNotContain "init_ended_ms=-"
     }
 
-    test("a never-crash init records the queue and start of its dispatched work") {
+    test("init records the queue and start of its dispatched work") {
         StartupTimeline.poolsChosen("lazy", "test")
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         os.initWithContext(getApplicationContext(), "appId") shouldBe true
         awaitUntil { os.isInitialized }
@@ -208,7 +208,7 @@ class StartupTimelineTests : FunSpec({
         summary shouldContain "init_result=success"
     }
 
-    test("a retry after a failed never-crash init is timed as its own attempt") {
+    test("a retry after a failed init is timed as its own attempt") {
         StartupTimeline.poolsChosen("lazy", "test")
         val gate = InitGate()
         gate.tryStart()
@@ -242,7 +242,7 @@ class StartupTimelineTests : FunSpec({
         (field(summary, "main_wait_ms") >= 300) shouldBe true
     }
 
-    test("an ANR 30 seconds or more after a never-crash init ended carries no timeline") {
+    test("an ANR 30 seconds or more after the init gate ended carries no timeline") {
         val gate = InitGate()
         gate.tryStart()
         gate.complete(InitState.SUCCESS)

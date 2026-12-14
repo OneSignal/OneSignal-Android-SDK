@@ -5,7 +5,7 @@ import com.onesignal.IOneSignal
 import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
-import com.onesignal.mocks.ChoiceTestHook
+import com.onesignal.mocks.OneSignalRuntimeHook
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
@@ -13,11 +13,11 @@ import io.kotest.matchers.types.shouldBeSameInstanceAs
 import java.util.concurrent.CopyOnWriteArrayList
 
 @RobolectricTest
-class OneSignalChoiceTests : FunSpec({
+class OneSignalRuntimeTests : FunSpec({
     fun resetChoice() {
-        ChoiceTestHook.clear()
+        OneSignalRuntimeHook.clear()
         listOf("pendingConsentRequired", "pendingConsentGiven", "pendingDisableGmsMissingPrompt")
-            .forEach { OneSignalChoice::class.java.getDeclaredField(it).apply { isAccessible = true }.set(OneSignalChoice, null) }
+            .forEach { OneSignalRuntime::class.java.getDeclaredField(it).apply { isAccessible = true }.set(OneSignalRuntime, null) }
     }
 
     beforeEach {
@@ -32,33 +32,33 @@ class OneSignalChoiceTests : FunSpec({
     }
 
     test("settings touched before init leave the implementation uncreated") {
-        OneSignalChoice.debug
-        OneSignalChoice.isInitialized shouldBe false
-        OneSignalChoice.consentRequired shouldBe false
-        OneSignalChoice.consentRequired = true
-        OneSignalChoice.consentGiven = true
-        OneSignalChoice.disableGMSMissingPrompt = true
+        OneSignalRuntime.debug
+        OneSignalRuntime.isInitialized shouldBe false
+        OneSignalRuntime.consentRequired shouldBe false
+        OneSignalRuntime.consentRequired = true
+        OneSignalRuntime.consentGiven = true
+        OneSignalRuntime.disableGMSMissingPrompt = true
 
-        OneSignalChoice.resolve().shouldBeInstanceOf<OneSignalImpV2>()
+        OneSignalRuntime.resolve().shouldBeInstanceOf<OneSignalImp>()
     }
 
     test("suspend consent accessors before init leave the implementation uncreated") {
-        OneSignalChoice.setConsentRequired(true)
-        OneSignalChoice.setConsentGiven(true)
-        OneSignalChoice.setDisableGMSMissingPrompt(true)
-        OneSignalChoice.getConsentRequired() shouldBe true
-        OneSignalChoice.getConsentGiven() shouldBe true
-        OneSignalChoice.getDisableGMSMissingPrompt() shouldBe true
+        OneSignalRuntime.setConsentRequired(true)
+        OneSignalRuntime.setConsentGiven(true)
+        OneSignalRuntime.setDisableGMSMissingPrompt(true)
+        OneSignalRuntime.getConsentRequired() shouldBe true
+        OneSignalRuntime.getConsentGiven() shouldBe true
+        OneSignalRuntime.getDisableGMSMissingPrompt() shouldBe true
 
-        OneSignalChoice.resolve().shouldBeInstanceOf<OneSignalImpV2>()
+        OneSignalRuntime.resolve().shouldBeInstanceOf<OneSignalImp>()
     }
 
     test("consent stashed before the implementation exists is applied to it") {
-        OneSignalChoice.consentRequired = true
-        OneSignalChoice.consentGiven = true
-        OneSignalChoice.disableGMSMissingPrompt = true
+        OneSignalRuntime.consentRequired = true
+        OneSignalRuntime.consentGiven = true
+        OneSignalRuntime.disableGMSMissingPrompt = true
 
-        val impl = OneSignalChoice.resolve()
+        val impl = OneSignalRuntime.resolve()
 
         impl.consentRequired shouldBe true
         impl.consentGiven shouldBe true
@@ -66,44 +66,44 @@ class OneSignalChoiceTests : FunSpec({
     }
 
     test("a setting written after the implementation exists reaches it instead of the stash") {
-        val impl = OneSignalChoice.resolve()
+        val impl = OneSignalRuntime.resolve()
 
-        OneSignalChoice.consentGiven = true
+        OneSignalRuntime.consentGiven = true
 
         impl.consentGiven shouldBe true
-        OneSignalChoice.consentGiven shouldBe true
+        OneSignalRuntime.consentGiven shouldBe true
     }
 
     test("log levels set before the implementation is built survive construction") {
         Logging.logLevel = LogLevel.VERBOSE
         Logging.visualLogLevel = LogLevel.ERROR
 
-        OneSignalChoice.resolve()
+        OneSignalRuntime.resolve()
 
         Logging.logLevel shouldBe LogLevel.VERBOSE
         Logging.visualLogLevel shouldBe LogLevel.ERROR
     }
 
     test("the first implementation is kept for the rest of the process") {
-        val first = OneSignalChoice.resolve()
+        val first = OneSignalRuntime.resolve()
 
-        OneSignalChoice.resolve() shouldBeSameInstanceAs first
-        OneSignalChoice.resolve() shouldBeSameInstanceAs first
+        OneSignalRuntime.resolve() shouldBeSameInstanceAs first
+        OneSignalRuntime.resolve() shouldBeSameInstanceAs first
     }
 
     test("a log listener that re-enters during resolve gets the published implementation") {
         val seen = CopyOnWriteArrayList<IOneSignal>()
-        val listener = ILogListener { seen += OneSignalChoice.resolve() }
+        val listener = ILogListener { seen += OneSignalRuntime.resolve() }
         Logging.addListener(listener)
         val impl =
             try {
-                OneSignalChoice.resolve()
+                OneSignalRuntime.resolve()
             } finally {
                 Logging.removeListener(listener)
             }
 
         seen.forEach { it shouldBeSameInstanceAs impl }
-        OneSignalChoice.resolve() shouldBeSameInstanceAs impl
-        impl.shouldBeInstanceOf<OneSignalImpV2>()
+        OneSignalRuntime.resolve() shouldBeSameInstanceAs impl
+        impl.shouldBeInstanceOf<OneSignalImp>()
     }
 })

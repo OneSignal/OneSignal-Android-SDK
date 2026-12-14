@@ -123,7 +123,7 @@ internal class CoreModule : IModule {
         // Purchase Tracking
         builder.register<TrackGooglePurchase>().provides<IStartableService>()
 
-        // Crash Uploader (crash handler is initialized directly in OneSignalImpV2 for early initialization)
+        // Crash Uploader (crash handler is initialized directly in OneSignalImp for early initialization)
         builder.register<OneSignalCrashUploaderWrapper>().provides<IStartableService>()
 
         // Observability events; the observability lifecycle manager attaches the remote telemetry after bootstrap.

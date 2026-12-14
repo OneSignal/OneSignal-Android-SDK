@@ -5,8 +5,8 @@ import com.onesignal.NotificationOpenedActivityHMS
 import com.onesignal.OneSignal
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.common.threading.suspendifyOnDefault
-import com.onesignal.mocks.ChoiceTestHook
 import com.onesignal.mocks.IOMockHelper
+import com.onesignal.mocks.OneSignalRuntimeHook
 import com.onesignal.notifications.internal.open.INotificationOpenedProcessorHMS
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -42,16 +42,16 @@ class NotificationOpenedActivityHMSTest : FunSpec({
         every { serviceProvider.getService(INotificationOpenedProcessorHMS::class.java) } returns processor
 
         mockkObject(OneSignal)
-        ChoiceTestHook.install()
+        OneSignalRuntimeHook.install()
         every { OneSignal.services } returns serviceProvider
         coEvery { OneSignal.initWithContext(any()) } returns true
-        ChoiceTestHook.initResult = { true }
+        OneSignalRuntimeHook.initResult = { true }
     }
 
     afterAny {
-        ChoiceTestHook.clear()
+        OneSignalRuntimeHook.clear()
         unmockkObject(OneSignal)
-        ChoiceTestHook.install()
+        OneSignalRuntimeHook.install()
     }
 
     test("does not finish the HMS trampoline until after HMS open processing runs") {
@@ -73,7 +73,7 @@ class NotificationOpenedActivityHMSTest : FunSpec({
 
     test("always finishes the HMS trampoline even when initialization fails") {
         coEvery { OneSignal.initWithContext(any()) } returns false
-        ChoiceTestHook.initResult = { false }
+        OneSignalRuntimeHook.initResult = { false }
 
         var capturedBlock: (suspend () -> Unit)? = null
         every { suspendifyOnDefault(any()) } answers { capturedBlock = firstArg() }

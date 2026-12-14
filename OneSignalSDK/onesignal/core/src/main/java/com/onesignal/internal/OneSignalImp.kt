@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
-internal class OneSignalImpV2 : IOneSignal,
+internal class OneSignalImp : IOneSignal,
     IServiceProvider {
     internal val gate = InitGate()
 

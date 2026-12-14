@@ -14,7 +14,7 @@ import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_ATTEMPTED
 import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_BLOCKED_BY_CONSENT
 import com.onesignal.debug.internal.logging.logger.android.unreachableLogRequest
 import com.onesignal.internal.LoggerLifecycleManager
-import com.onesignal.internal.OneSignalImpV2
+import com.onesignal.internal.OneSignalImp
 import com.onesignal.logger.ILogHttpSender
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -24,7 +24,7 @@ import kotlinx.coroutines.runBlocking
  * Observable behavior after init: settings, a cached app id, consent, and the log sender.
  */
 @RobolectricTest
-class OneSignalImpV2BehaviorTests : FunSpec({
+class OneSignalImpBehaviorTests : FunSpec({
 
     fun IOneSignal.awaitInit(timeoutMs: Long = 5_000): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -52,7 +52,7 @@ class OneSignalImpV2BehaviorTests : FunSpec({
 
     /** Inits a throwaway instance of the same implementation and waits until its app ID is on disk. */
     fun IOneSignal.cacheAppId(context: Context, appId: String) {
-        val warm = OneSignalImpV2()
+        val warm = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
         warm.initWithContext(context, appId)
         warm.awaitInit() shouldBe true
@@ -64,7 +64,7 @@ class OneSignalImpV2BehaviorTests : FunSpec({
 
     fun check(scenario: (IOneSignal, Context) -> Any?) {
         clearPrefs()
-        scenario(OneSignalImpV2().also { Logging.logLevel = LogLevel.NONE }, getApplicationContext())
+        scenario(OneSignalImp().also { Logging.logLevel = LogLevel.NONE }, getApplicationContext())
     }
 
     beforeAny { Logging.logLevel = LogLevel.NONE }

@@ -29,7 +29,7 @@
     public static ** valueOf(java.lang.String);
 }
 
-# Optional feature modules are loaded by fully-qualified name (OneSignalImpV2 loads them via
+# Optional feature modules are loaded by fully-qualified name (OneSignalImp loads them via
 # Class.forName(...).newInstance()), so the name must be preserved and a no-arg constructor kept.
 -keep class ** implements com.onesignal.common.modules.IModule {
     <init>();

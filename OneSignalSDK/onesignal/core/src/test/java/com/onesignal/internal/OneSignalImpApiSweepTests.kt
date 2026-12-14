@@ -47,7 +47,7 @@ private fun dummy(type: KType): Any? {
 
 private fun KCallable<*>.label() = "$name(${parameters.drop(1).joinToString { it.type.toString() }})"
 
-// Initializing with a real context is SDKInitV2Tests' job; here only the null-context variants run.
+// Initializing with a real context is SDKInitTests' job; here only the null-context variants run.
 private fun KCallable<*>.startsInit() = parameters.any { it.type.classifier == Context::class && !it.type.isMarkedNullable }
 
 private fun KCallable<*>.isApi() = name !in setOf("equals", "hashCode", "toString") && !startsInit()
@@ -122,7 +122,7 @@ private fun nullSweep(
     }
 
 // DebugManager's init resets the level to WARN, and WARN reaches the unmocked android.util.Log.
-private fun quietOneSignal() = OneSignalImpV2().also { Logging.logLevel = LogLevel.NONE }
+private fun quietOneSignal() = OneSignalImp().also { Logging.logLevel = LogLevel.NONE }
 
 private fun failedOneSignal() =
     quietOneSignal().also {
@@ -130,7 +130,7 @@ private fun failedOneSignal() =
         it.gate.complete(InitState.FAILED)
     }
 
-private fun managers(os: OneSignalImpV2): List<Pair<KClass<*>, () -> Any>> =
+private fun managers(os: OneSignalImp): List<Pair<KClass<*>, () -> Any>> =
     listOf(
         IUserManager::class to { os.user },
         IPushSubscription::class to { os.user.pushSubscription },
@@ -140,7 +140,7 @@ private fun managers(os: OneSignalImpV2): List<Pair<KClass<*>, () -> Any>> =
         ISessionManager::class to { os.session },
     )
 
-class OneSignalImpV2ApiSweepTests : FunSpec({
+class OneSignalImpApiSweepTests : FunSpec({
     test("no IOneSignal member throws or hangs before init") {
         sweep(IOneSignal::class) { quietOneSignal() } shouldBe emptyList()
     }

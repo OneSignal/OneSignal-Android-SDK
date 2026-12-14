@@ -6,16 +6,13 @@ import io.mockk.coEvery
 import io.mockk.mockk
 
 /**
- * Installs a stand-in for the process-wide SDK implementation.
- *
- * `OneSignal.getService` is inline and the object mock does not reliably intercept the suspend
- * `initWithContext`, so both can reach the real implementation and run a real init in a unit test.
+ * Stand-in for the process-wide SDK. Reflective: OneSignalRuntime is internal to :core.
+ * OneSignal.getService is inline, so an object mock does not intercept initWithContext.
  */
-object ChoiceTestHook {
-    // Reflective because OneSignalChoice is internal to :core and this helper is a separate module.
-    private val choice by lazy { Class.forName("com.onesignal.internal.OneSignalChoice") }
-    private val instance by lazy { choice.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) }
-    private val chosen by lazy { choice.getDeclaredField("chosen").apply { isAccessible = true } }
+object OneSignalRuntimeHook {
+    private val runtimeClass by lazy { Class.forName("com.onesignal.internal.OneSignalRuntime") }
+    private val instance by lazy { runtimeClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) }
+    private val sdkField by lazy { runtimeClass.getDeclaredField("sdk").apply { isAccessible = true } }
 
     /** What the stand-in returns from `initWithContext`, for specs that drive init success. */
     var initResult: () -> Boolean = { false }
@@ -29,7 +26,7 @@ object ChoiceTestHook {
         return fake
     }
 
-    fun publish(impl: IOneSignal?) = chosen.set(instance, impl)
+    fun publish(impl: IOneSignal?) = sdkField.set(instance, impl)
 
     fun clear() {
         initResult = { false }

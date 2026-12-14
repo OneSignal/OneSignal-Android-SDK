@@ -5,7 +5,7 @@ import com.onesignal.common.OneSignalUtils
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.debug.IDebugManager
 import com.onesignal.inAppMessages.IInAppMessagesManager
-import com.onesignal.internal.OneSignalChoice
+import com.onesignal.internal.OneSignalRuntime
 import com.onesignal.location.ILocationManager
 import com.onesignal.notifications.INotificationsManager
 import com.onesignal.session.ISessionManager
@@ -28,7 +28,7 @@ object OneSignal {
      */
     @JvmStatic
     val isInitialized: Boolean
-        get() = OneSignalChoice.isInitialized
+        get() = OneSignalRuntime.isInitialized
 
     /**
      * The current SDK version as a string.
@@ -43,7 +43,7 @@ object OneSignal {
      */
     @JvmStatic
     val User: IUserManager
-        get() = OneSignalChoice.resolve().user
+        get() = OneSignalRuntime.resolve().user
 
     /**
      * The session manager for accessing session-scoped management.
@@ -51,7 +51,7 @@ object OneSignal {
      */
     @JvmStatic
     val Session: ISessionManager
-        get() = OneSignalChoice.resolve().session
+        get() = OneSignalRuntime.resolve().session
 
     /**
      * The notification manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
@@ -59,7 +59,7 @@ object OneSignal {
      */
     @JvmStatic
     val Notifications: INotificationsManager
-        get() = OneSignalChoice.resolve().notifications
+        get() = OneSignalRuntime.resolve().notifications
 
     /**
      * The location manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
@@ -67,7 +67,7 @@ object OneSignal {
      */
     @JvmStatic
     val Location: ILocationManager
-        get() = OneSignalChoice.resolve().location
+        get() = OneSignalRuntime.resolve().location
 
     /**
      * The In App Messaging manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
@@ -75,7 +75,7 @@ object OneSignal {
      */
     @JvmStatic
     val InAppMessages: IInAppMessagesManager
-        get() = OneSignalChoice.resolve().inAppMessages
+        get() = OneSignalRuntime.resolve().inAppMessages
 
     /**
      * Access to debug the SDK in the additional information is required to diagnose any
@@ -85,7 +85,7 @@ object OneSignal {
      */
     @JvmStatic
     val Debug: IDebugManager
-        get() = OneSignalChoice.debug
+        get() = OneSignalRuntime.debug
 
     /**
      * Determines whether a user must consent to privacy prior
@@ -95,9 +95,9 @@ object OneSignal {
      */
     @JvmStatic
     var consentRequired: Boolean
-        get() = OneSignalChoice.consentRequired
+        get() = OneSignalRuntime.consentRequired
         set(value) {
-            OneSignalChoice.consentRequired = value
+            OneSignalRuntime.consentRequired = value
         }
 
     /**
@@ -106,9 +106,9 @@ object OneSignal {
      */
     @JvmStatic
     var consentGiven: Boolean
-        get() = OneSignalChoice.consentGiven
+        get() = OneSignalRuntime.consentGiven
         set(value) {
-            OneSignalChoice.consentGiven = value
+            OneSignalRuntime.consentGiven = value
         }
 
     /**
@@ -116,9 +116,9 @@ object OneSignal {
      */
     @JvmStatic
     var disableGMSMissingPrompt: Boolean
-        get() = OneSignalChoice.disableGMSMissingPrompt
+        get() = OneSignalRuntime.disableGMSMissingPrompt
         set(value) {
-            OneSignalChoice.disableGMSMissingPrompt = value
+            OneSignalRuntime.disableGMSMissingPrompt = value
         }
 
     /**
@@ -133,7 +133,7 @@ object OneSignal {
         context: Context?,
         appId: String?,
     ) {
-        OneSignalChoice.resolve().initWithContext(context, appId)
+        OneSignalRuntime.resolve().initWithContext(context, appId)
     }
 
     /**
@@ -151,7 +151,7 @@ object OneSignal {
         context: Context?,
         appId: String? = null,
     ): Boolean {
-        return OneSignalChoice.resolve().initWithContextSuspend(context, appId)
+        return OneSignalRuntime.resolve().initWithContextSuspend(context, appId)
     }
 
     /**
@@ -163,7 +163,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getUserSuspend(): IUserManager {
-        return OneSignalChoice.resolve().getUser()
+        return OneSignalRuntime.resolve().getUser()
     }
 
     /**
@@ -175,7 +175,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getSessionSuspend(): ISessionManager {
-        return OneSignalChoice.resolve().getSession()
+        return OneSignalRuntime.resolve().getSession()
     }
 
     /**
@@ -187,7 +187,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getNotificationsSuspend(): INotificationsManager {
-        return OneSignalChoice.resolve().getNotifications()
+        return OneSignalRuntime.resolve().getNotifications()
     }
 
     /**
@@ -199,7 +199,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getLocationSuspend(): ILocationManager {
-        return OneSignalChoice.resolve().getLocation()
+        return OneSignalRuntime.resolve().getLocation()
     }
 
     /**
@@ -211,7 +211,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getInAppMessagesSuspend(): IInAppMessagesManager {
-        return OneSignalChoice.resolve().getInAppMessages()
+        return OneSignalRuntime.resolve().getInAppMessages()
     }
 
     /**
@@ -222,7 +222,7 @@ object OneSignal {
      * @return Whether a user must consent to privacy prior to their user data being sent to OneSignal.
      */
     @JvmStatic
-    suspend fun getConsentRequiredSuspend(): Boolean = OneSignalChoice.getConsentRequired()
+    suspend fun getConsentRequiredSuspend(): Boolean = OneSignalRuntime.getConsentRequired()
 
     /**
      * Set the consent required flag in a thread-safe manner without blocking the calling thread.
@@ -234,7 +234,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setConsentRequiredSuspend(required: Boolean) {
-        OneSignalChoice.setConsentRequired(required)
+        OneSignalRuntime.setConsentRequired(required)
     }
 
     /**
@@ -247,7 +247,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getConsentGivenSuspend(): Boolean {
-        return OneSignalChoice.getConsentGiven()
+        return OneSignalRuntime.getConsentGiven()
     }
 
     /**
@@ -259,7 +259,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setConsentGivenSuspend(value: Boolean) {
-        OneSignalChoice.setConsentGiven(value)
+        OneSignalRuntime.setConsentGiven(value)
     }
 
     /**
@@ -271,7 +271,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getDisableGMSMissingPromptSuspend(): Boolean {
-        return OneSignalChoice.getDisableGMSMissingPrompt()
+        return OneSignalRuntime.getDisableGMSMissingPrompt()
     }
 
     /**
@@ -283,7 +283,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setDisableGMSMissingPromptSuspend(value: Boolean) {
-        OneSignalChoice.setDisableGMSMissingPrompt(value)
+        OneSignalRuntime.setDisableGMSMissingPrompt(value)
     }
 
     /**
@@ -305,7 +305,7 @@ object OneSignal {
      * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
      */
     @JvmStatic
-    fun login(externalId: String?) = OneSignalChoice.resolve().login(externalId)
+    fun login(externalId: String?) = OneSignalRuntime.resolve().login(externalId)
 
     /**
      * Login to OneSignal under the user identified by the [externalId] provided. The act of
@@ -332,7 +332,7 @@ object OneSignal {
     fun login(
         externalId: String?,
         jwtBearerToken: String? = null,
-    ) = OneSignalChoice.resolve().login(externalId, jwtBearerToken)
+    ) = OneSignalRuntime.resolve().login(externalId, jwtBearerToken)
 
     /**
      * Logout the user previously logged in via [login]. The [User] property now references
@@ -341,7 +341,7 @@ object OneSignal {
      * data is not cleared.
      */
     @JvmStatic
-    fun logout() = OneSignalChoice.resolve().logout()
+    fun logout() = OneSignalRuntime.resolve().logout()
 
     /**
      * Update the JWT bearer token associated with [externalId]. Use this when your backend
@@ -356,7 +356,7 @@ object OneSignal {
     fun updateUserJwt(
         externalId: String?,
         token: String?,
-    ) = OneSignalChoice.resolve().updateUserJwt(externalId, token)
+    ) = OneSignalRuntime.resolve().updateUserJwt(externalId, token)
 
     /**
      * Subscribe a listener for JWT-invalidated events. Fires on a background thread when
@@ -369,12 +369,12 @@ object OneSignal {
      */
     @JvmStatic
     fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        OneSignalChoice.resolve().addUserJwtInvalidatedListener(listener)
+        OneSignalRuntime.resolve().addUserJwtInvalidatedListener(listener)
 
     /** Unsubscribe a listener previously registered via [addUserJwtInvalidatedListener]. */
     @JvmStatic
     fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        OneSignalChoice.resolve().removeUserJwtInvalidatedListener(listener)
+        OneSignalRuntime.resolve().removeUserJwtInvalidatedListener(listener)
 
     /**
      * Used to initialize the SDK when driven through user action. It is assumed [initWithContext]
@@ -385,7 +385,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun initWithContext(context: Context?): Boolean {
-        return OneSignalChoice.resolve().initWithContext(context)
+        return OneSignalRuntime.resolve().initWithContext(context)
     }
 
     /**
@@ -417,7 +417,7 @@ object OneSignal {
         externalId: String?,
         jwtBearerToken: String? = null,
     ) {
-        OneSignalChoice.resolve().loginSuspend(externalId, jwtBearerToken)
+        OneSignalRuntime.resolve().loginSuspend(externalId, jwtBearerToken)
     }
 
     /**
@@ -431,7 +431,7 @@ object OneSignal {
         externalId: String?,
         profile: OneSignalUserProfile,
         jwtBearerToken: String? = null,
-    ): OneSignalResult<LoginData> = OneSignalChoice.resolve().login(externalId, profile, jwtBearerToken)
+    ): OneSignalResult<LoginData> = OneSignalRuntime.resolve().login(externalId, profile, jwtBearerToken)
 
     /**
      * Logout the current user without blocking the calling thread.
@@ -444,7 +444,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun logoutSuspend() {
-        OneSignalChoice.resolve().logoutSuspend()
+        OneSignalRuntime.resolve().logoutSuspend()
     }
 
     /**
@@ -459,7 +459,7 @@ object OneSignal {
         externalId: String?,
         token: String?,
     ) {
-        OneSignalChoice.resolve().updateUserJwtSuspend(externalId, token)
+        OneSignalRuntime.resolve().updateUserJwtSuspend(externalId, token)
     }
 
     /**
@@ -469,7 +469,7 @@ object OneSignal {
      * THIS IS AN INTERNAL INTERFACE AND SHOULD NOT BE USED DIRECTLY.
      */
     val services: IServiceProvider
-        get() = OneSignalChoice.resolve() as IServiceProvider
+        get() = OneSignalRuntime.resolve() as IServiceProvider
 
     /**
      * Inline function to retrieve a specific service.

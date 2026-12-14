@@ -100,7 +100,7 @@ class FeatureFlagsRefreshServiceTests : FunSpec({
 
         val service = FeatureFlagsRefreshService(app, store, backend).apply { refreshIntervalMs = 0L }
 
-        // Mirrors `OneSignalImpV2.internalInit` -> `startupService.scheduleStart()`: synchronously
+        // Mirrors `OneSignalImp.internalInit` -> `startupService.scheduleStart()`: synchronously
         // attaches the lifecycle handler, which fires `onFocus(true)` -> initial fetch.
         service.start()
         awaitIO()

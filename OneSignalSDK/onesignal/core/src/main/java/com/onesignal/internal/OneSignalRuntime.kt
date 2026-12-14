@@ -6,30 +6,30 @@ import com.onesignal.debug.internal.DebugManager
 import com.onesignal.debug.internal.logging.Logging
 
 /** Process-wide SDK implementation. Settings touched before it exists are applied when it is created. */
-internal object OneSignalChoice {
+internal object OneSignalRuntime {
     val isInitialized: Boolean
-        get() = chosen?.isInitialized ?: false
+        get() = sdk?.isInitialized ?: false
 
     val debug: IDebugManager
         get() = debugManager
 
     var consentRequired: Boolean
-        get() = readBeforeChoice(pendingConsentRequired) { it.consentRequired }
-        set(value) = setBeforeChoice(value, { pendingConsentRequired = it }) { it.consentRequired = value }
+        get() = readBeforeSdk(pendingConsentRequired) { it.consentRequired }
+        set(value) = setBeforeSdk(value, { pendingConsentRequired = it }) { it.consentRequired = value }
 
     var consentGiven: Boolean
-        get() = readBeforeChoice(pendingConsentGiven) { it.consentGiven }
-        set(value) = setBeforeChoice(value, { pendingConsentGiven = it }) { it.consentGiven = value }
+        get() = readBeforeSdk(pendingConsentGiven) { it.consentGiven }
+        set(value) = setBeforeSdk(value, { pendingConsentGiven = it }) { it.consentGiven = value }
 
     var disableGMSMissingPrompt: Boolean
-        get() = readBeforeChoice(pendingDisableGmsMissingPrompt) { it.disableGMSMissingPrompt }
+        get() = readBeforeSdk(pendingDisableGmsMissingPrompt) { it.disableGMSMissingPrompt }
         set(value) =
-            setBeforeChoice(value, { pendingDisableGmsMissingPrompt = it }) { it.disableGMSMissingPrompt = value }
+            setBeforeSdk(value, { pendingDisableGmsMissingPrompt = it }) { it.disableGMSMissingPrompt = value }
 
     // The re-read is not redundant despite the volatile: it waits out an in-flight [resolve] rather
     // than answering from the stash. Same value either way, since resolve copies the stash first.
     suspend fun getConsentRequired(): Boolean {
-        val ready = chosen ?: synchronized(choiceLock) { chosen }
+        val ready = sdk ?: synchronized(runtimeLock) { sdk }
         return if (ready != null) ready.getConsentRequired() else pendingConsentRequired == true
     }
 
@@ -38,7 +38,7 @@ internal object OneSignalChoice {
     }
 
     suspend fun getConsentGiven(): Boolean {
-        val ready = chosen ?: synchronized(choiceLock) { chosen }
+        val ready = sdk ?: synchronized(runtimeLock) { sdk }
         return if (ready != null) ready.getConsentGiven() else pendingConsentGiven == true
     }
 
@@ -47,7 +47,7 @@ internal object OneSignalChoice {
     }
 
     suspend fun getDisableGMSMissingPrompt(): Boolean {
-        val ready = chosen ?: synchronized(choiceLock) { chosen }
+        val ready = sdk ?: synchronized(runtimeLock) { sdk }
         return if (ready != null) ready.getDisableGMSMissingPrompt() else pendingDisableGmsMissingPrompt == true
     }
 
@@ -56,10 +56,10 @@ internal object OneSignalChoice {
     }
 
     fun resolve(): IOneSignal {
-        chosen?.let { return it }
+        sdk?.let { return it }
         val published: IOneSignal
-        synchronized(choiceLock) {
-            val current = chosen
+        synchronized(runtimeLock) {
+            val current = sdk
             published =
                 if (current != null) {
                     current
@@ -67,23 +67,23 @@ internal object OneSignalChoice {
                     // Construction resets log levels. Put back whatever was set before it.
                     val keptLogLevel = Logging.logLevel
                     val keptVisualLogLevel = Logging.visualLogLevel
-                    val impl = OneSignalImpV2()
+                    val impl = OneSignalImp()
                     Logging.logLevel = keptLogLevel
                     Logging.visualLogLevel = keptVisualLogLevel
                     pendingConsentRequired?.let { impl.consentRequired = it }
                     pendingConsentGiven?.let { impl.consentGiven = it }
                     pendingDisableGmsMissingPrompt?.let { impl.disableGMSMissingPrompt = it }
-                    // choiceLock is reentrant: a log listener that called back in may have published first.
-                    chosen ?: impl.also { chosen = it }
+                    // runtimeLock is reentrant: a log listener that called back in may have published first.
+                    sdk ?: impl.also { sdk = it }
                 }
         }
         return published
     }
 
     @Volatile
-    private var chosen: IOneSignal? = null
+    private var sdk: IOneSignal? = null
 
-    private val choiceLock = Any()
+    private val runtimeLock = Any()
 
     @Volatile
     private var pendingConsentRequired: Boolean? = null
@@ -96,14 +96,14 @@ internal object OneSignalChoice {
 
     private val debugManager: IDebugManager by lazy { DebugManager() }
 
-    private fun readBeforeChoice(pending: Boolean?, read: (IOneSignal) -> Boolean): Boolean {
-        val ready = chosen ?: synchronized(choiceLock) { chosen }
+    private fun readBeforeSdk(pending: Boolean?, read: (IOneSignal) -> Boolean): Boolean {
+        val ready = sdk ?: synchronized(runtimeLock) { sdk }
         return if (ready != null) read(ready) else pending == true
     }
 
-    private fun setBeforeChoice(value: Boolean, stash: (Boolean) -> Unit, write: (IOneSignal) -> Unit) {
-        val impl = synchronized(choiceLock) {
-            val current = chosen
+    private fun setBeforeSdk(value: Boolean, stash: (Boolean) -> Unit, write: (IOneSignal) -> Unit) {
+        val impl = synchronized(runtimeLock) {
+            val current = sdk
             if (current == null) stash(value)
             current
         }
@@ -111,8 +111,8 @@ internal object OneSignalChoice {
     }
 
     private suspend fun writeSuspend(value: Boolean, stash: (Boolean) -> Unit, write: suspend (IOneSignal) -> Unit) {
-        val impl = synchronized(choiceLock) {
-            val current = chosen
+        val impl = synchronized(runtimeLock) {
+            val current = sdk
             if (current == null) stash(value)
             current
         }

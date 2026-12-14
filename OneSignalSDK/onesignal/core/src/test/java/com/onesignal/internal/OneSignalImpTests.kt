@@ -16,18 +16,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CopyOnWriteArrayList
 
-class OneSignalImpV2Tests : FunSpec({
+class OneSignalImpTests : FunSpec({
     beforeAny {
         Logging.logLevel = LogLevel.NONE
     }
 
-    fun markInitialized(os: OneSignalImpV2) {
+    fun markInitialized(os: OneSignalImp) {
         os.gate.tryStart()
         os.gate.complete(InitState.SUCCESS)
     }
 
     test("attempting login before initWithContext is ignored without throwing") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         // NONE: otherwise Logging.error calls the unmocked android.util.Log.
         Logging.logLevel = LogLevel.NONE
 
@@ -40,7 +40,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("a null JWT token is logged and ignored instead of throwing") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         // The suspend overload logs from an IO thread.
         val entries = CopyOnWriteArrayList<String>()
         val listener = ILogListener { entries.add(it.entry) }
@@ -58,7 +58,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("a null context or externalId is logged, and the log says the SDK is not initialized") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         val entries = mutableListOf<String>()
         val listener = ILogListener { entries.add(it.entry) }
         Logging.addListener(listener)
@@ -81,7 +81,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("login with a null or empty externalId after init does not switch user") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         markInitialized(os)
         // NONE: otherwise Logging.error calls the unmocked android.util.Log.
         Logging.logLevel = LogLevel.NONE
@@ -91,7 +91,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("login with a null byte in externalId after init does not switch user") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         markInitialized(os)
         Logging.logLevel = LogLevel.NONE
 
@@ -99,7 +99,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("updateUserJwt with empty externalId or token after init does not store the token") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         markInitialized(os)
         Logging.logLevel = LogLevel.NONE
 
@@ -109,7 +109,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("composite login returns NOT_INITIALIZED when init failed") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
         os.gate.tryStart()
         os.gate.complete(InitState.FAILED)
@@ -122,7 +122,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("composite login with a null externalId returns INVALID_ARGUMENT") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
         markInitialized(os)
 
@@ -133,7 +133,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("composite login rejects a null tag value") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
         @Suppress("UNCHECKED_CAST")
         val tags = mapOf("level" to null) as Map<String, String>
@@ -145,7 +145,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("cancelling composite login while init is in progress rethrows cancellation") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
         os.gate.tryStart()
         var cancelled = false
@@ -167,7 +167,7 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("attempting logout before initWithContext is ignored without throwing") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         Logging.logLevel = LogLevel.NONE
 
         os.logout()
@@ -176,10 +176,10 @@ class OneSignalImpV2Tests : FunSpec({
     }
 
     test("blockingGet returns synchronously without dispatching when initState is SUCCESS") {
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
         markInitialized(os)
 
-        val blockingGet = OneSignalImpV2::class.java.getDeclaredMethod("blockingGet", Function0::class.java)
+        val blockingGet = OneSignalImp::class.java.getDeclaredMethod("blockingGet", Function0::class.java)
         blockingGet.isAccessible = true
 
         val getter = { "value" }
@@ -191,7 +191,7 @@ class OneSignalImpV2Tests : FunSpec({
         context("before initWithContext") {
             test("get returns false by default") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then
                 os.consentRequired shouldBe false
@@ -199,7 +199,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set and get works correctly") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When
                 os.consentRequired = true
@@ -216,7 +216,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set should not throw") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then - should not throw
                 os.consentRequired = false
@@ -229,7 +229,7 @@ class OneSignalImpV2Tests : FunSpec({
         context("before initWithContext") {
             test("get returns false by default") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then
                 os.consentGiven shouldBe false
@@ -237,7 +237,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set and get works correctly") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When
                 os.consentGiven = true
@@ -254,7 +254,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set should not throw") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then - should not throw
                 os.consentGiven = true
@@ -267,7 +267,7 @@ class OneSignalImpV2Tests : FunSpec({
         context("before initWithContext") {
             test("get returns false by default") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then
                 os.disableGMSMissingPrompt shouldBe false
@@ -275,7 +275,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set and get works correctly") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When
                 os.disableGMSMissingPrompt = true
@@ -292,7 +292,7 @@ class OneSignalImpV2Tests : FunSpec({
 
             test("set should not throw") {
                 // Given
-                val os = OneSignalImpV2()
+                val os = OneSignalImp()
 
                 // When & Then - should not throw
                 os.disableGMSMissingPrompt = true
@@ -304,7 +304,7 @@ class OneSignalImpV2Tests : FunSpec({
     context("property consistency tests") {
         test("all properties maintain state correctly") {
             // Given
-            val os = OneSignalImpV2()
+            val os = OneSignalImp()
 
             // When - set all properties to true
             os.consentRequired = true
@@ -329,7 +329,7 @@ class OneSignalImpV2Tests : FunSpec({
 
         test("properties are independent of each other") {
             // Given
-            val os = OneSignalImpV2()
+            val os = OneSignalImp()
 
             // When - set only consentRequired to true
             os.consentRequired = true
