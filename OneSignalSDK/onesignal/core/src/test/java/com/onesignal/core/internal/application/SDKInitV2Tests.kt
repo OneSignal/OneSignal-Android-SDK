@@ -1083,6 +1083,20 @@ class SDKInitV2Tests : FunSpec({
     }
 })
 
+/** Shared preferences block until [unblockTrigger] is counted down. */
+class BlockingPrefsContext(
+    context: Context,
+    private val unblockTrigger: CountDownLatch,
+) : ContextWrapper(context) {
+    override fun getSharedPreferences(
+        name: String,
+        mode: Int,
+    ): SharedPreferences {
+        unblockTrigger.await()
+        return super.getSharedPreferences(name, mode)
+    }
+}
+
 /** Gives each test its own SharedPreferences files, so other tests' writes can't leak in. */
 class IsolatedPrefsContext(context: Context) : ContextWrapper(context) {
     private val prefix = java.util.UUID.randomUUID().toString()

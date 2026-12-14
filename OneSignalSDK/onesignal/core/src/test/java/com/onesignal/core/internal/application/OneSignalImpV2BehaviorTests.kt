@@ -14,21 +14,17 @@ import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_ATTEMPTED
 import com.onesignal.debug.internal.logging.logger.android.LOG_SEND_BLOCKED_BY_CONSENT
 import com.onesignal.debug.internal.logging.logger.android.unreachableLogRequest
 import com.onesignal.internal.LoggerLifecycleManager
-import com.onesignal.internal.OneSignalImp
 import com.onesignal.internal.OneSignalImpV2
 import com.onesignal.logger.ILogHttpSender
-import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.runBlocking
 
 /**
- * Runs the same scenario on the legacy and the never-crash implementation and compares what the app
- * can observe. The only intended differences are the calls that used to throw, which are covered by
- * the V2 suites; everything here must stay identical.
+ * Observable behavior after init: settings, a cached app id, consent, and the log sender.
  */
 @RobolectricTest
-class OneSignalImpParityTests : FunSpec({
+class OneSignalImpV2BehaviorTests : FunSpec({
 
     fun IOneSignal.awaitInit(timeoutMs: Long = 5_000): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -56,7 +52,7 @@ class OneSignalImpParityTests : FunSpec({
 
     /** Inits a throwaway instance of the same implementation and waits until its app ID is on disk. */
     fun IOneSignal.cacheAppId(context: Context, appId: String) {
-        val warm = if (this is OneSignalImpV2) OneSignalImpV2() else OneSignalImp()
+        val warm = OneSignalImpV2()
         Logging.logLevel = LogLevel.NONE
         warm.initWithContext(context, appId)
         warm.awaitInit() shouldBe true
@@ -66,29 +62,16 @@ class OneSignalImpParityTests : FunSpec({
         prefs.all.values.any { it.toString().contains(appId) } shouldBe true
     }
 
-    fun implementations(): List<Pair<String, () -> IOneSignal>> =
-        listOf(
-            "legacy" to { OneSignalImp().also { Logging.logLevel = LogLevel.NONE } },
-            "v2" to { OneSignalImpV2().also { Logging.logLevel = LogLevel.NONE } },
-        )
-
-    /** Runs [scenario] on a fresh instance of each implementation, with clean prefs, and compares the results. */
-    fun parity(scenario: (IOneSignal, Context) -> Any?) {
-        val results =
-            implementations().map { (name, create) ->
-                clearPrefs()
-                name to scenario(create(), getApplicationContext())
-            }
-        withClue("legacy=${results[0].second} v2=${results[1].second}") {
-            results[1].second shouldBe results[0].second
-        }
+    fun check(scenario: (IOneSignal, Context) -> Any?) {
+        clearPrefs()
+        scenario(OneSignalImpV2().also { Logging.logLevel = LogLevel.NONE }, getApplicationContext())
     }
 
     beforeAny { Logging.logLevel = LogLevel.NONE }
     afterAny { clearPrefs() }
 
     test("init then reading every top-level value") {
-        parity { os, context ->
+        check { os, context ->
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
             os.isInitialized shouldBe true
@@ -109,7 +92,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("settings changed before init reach the config model") {
-        parity { os, context ->
+        check { os, context ->
             os.consentRequired = true
             os.disableGMSMissingPrompt = true
             val beforeInit = listOf(os.consentRequired, os.consentGiven, os.disableGMSMissingPrompt)
@@ -122,7 +105,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("a second initWithContext after success keeps the first app ID") {
-        parity { os, context ->
+        check { os, context ->
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
             os.isInitialized shouldBe true
@@ -134,7 +117,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("login, tags and logout after init") {
-        parity { os, context ->
+        check { os, context ->
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
             os.isInitialized shouldBe true
@@ -151,7 +134,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("a cached app ID is reused when init is called with an empty app ID") {
-        parity { os, context ->
+        check { os, context ->
             os.cacheAppId(context, "cachedAppId")
 
             os.initWithContext(context, "")
@@ -163,7 +146,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("init with a null app ID resolves from the cache written by an earlier init") {
-        parity { os, context ->
+        check { os, context ->
             os.cacheAppId(context, "cachedAppId")
 
             val result =
@@ -185,7 +168,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("giving consent through the property does not force the operation queue") {
-        parity { os, context ->
+        check { os, context ->
             // Require consent so init skips the params fetch and no HYDRATE
             // races to force the queue.
             os.consentRequired = true
@@ -202,7 +185,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("giving consent through the suspend setter does not force the operation queue") {
-        parity { os, context ->
+        check { os, context ->
             os.consentRequired = true
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
@@ -224,7 +207,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("the log sender follows the privacy consent held in the config model after init") {
-        parity { os, context ->
+        check { os, context ->
             os.consentRequired = true
             os.initWithContext(context, "appId")
             os.awaitInit() shouldBe true
@@ -242,7 +225,7 @@ class OneSignalImpParityTests : FunSpec({
     }
 
     test("the log sender follows privacy consent set before init has copied it into the model") {
-        parity { os, context ->
+        check { os, context ->
             os.consentRequired = true
             // Passing null appId stops init after building the logger and
             // before copying consent to the model.

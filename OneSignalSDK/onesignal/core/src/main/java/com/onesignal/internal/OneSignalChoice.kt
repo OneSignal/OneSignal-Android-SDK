@@ -1,12 +1,11 @@
 package com.onesignal.internal
 
-import android.content.Context
 import com.onesignal.IOneSignal
 import com.onesignal.debug.IDebugManager
 import com.onesignal.debug.internal.DebugManager
 import com.onesignal.debug.internal.logging.Logging
 
-/** Process-wide SDK choice. Delete this with [NeverCrashKillSwitch]. */
+/** Process-wide SDK implementation. Settings touched before it exists are applied when it is created. */
 internal object OneSignalChoice {
     val isInitialized: Boolean
         get() = chosen?.isInitialized ?: false
@@ -56,35 +55,28 @@ internal object OneSignalChoice {
         writeSuspend(value, { pendingDisableGmsMissingPrompt = it }) { it.setDisableGMSMissingPrompt(value) }
     }
 
-    // The startup provider usually evaluated already. Otherwise only a Context passed to init can.
-    fun resolve(context: Context? = null): IOneSignal {
+    fun resolve(): IOneSignal {
         chosen?.let { return it }
         val published: IOneSignal
-        val isNew: Boolean
         synchronized(choiceLock) {
             val current = chosen
-            if (current != null) {
-                published = current
-                isNew = false
-            } else {
-                if (context != null) NeverCrashKillSwitch.evaluate(context)
-                // Construction resets log levels. Put back whatever was set before the choice.
-                val keptLogLevel = Logging.logLevel
-                val keptVisualLogLevel = Logging.visualLogLevel
-                val impl = NeverCrashKillSwitch.create()
-                Logging.logLevel = keptLogLevel
-                Logging.visualLogLevel = keptVisualLogLevel
-                pendingConsentRequired?.let { impl.consentRequired = it }
-                pendingConsentGiven?.let { impl.consentGiven = it }
-                pendingDisableGmsMissingPrompt?.let { impl.disableGMSMissingPrompt = it }
-                // choiceLock is reentrant: a log listener that called back in may have published first.
-                val raced = chosen
-                published = raced ?: impl.also { chosen = it }
-                isNew = raced == null
-            }
+            published =
+                if (current != null) {
+                    current
+                } else {
+                    // Construction resets log levels. Put back whatever was set before it.
+                    val keptLogLevel = Logging.logLevel
+                    val keptVisualLogLevel = Logging.visualLogLevel
+                    val impl = OneSignalImpV2()
+                    Logging.logLevel = keptLogLevel
+                    Logging.visualLogLevel = keptVisualLogLevel
+                    pendingConsentRequired?.let { impl.consentRequired = it }
+                    pendingConsentGiven?.let { impl.consentGiven = it }
+                    pendingDisableGmsMissingPrompt?.let { impl.disableGMSMissingPrompt = it }
+                    // choiceLock is reentrant: a log listener that called back in may have published first.
+                    chosen ?: impl.also { chosen = it }
+                }
         }
-        // Logged after publishing, so a listener that re-enters the SDK finds the implementation.
-        NeverCrashKillSwitch.logChoice(isNew)
         return published
     }
 

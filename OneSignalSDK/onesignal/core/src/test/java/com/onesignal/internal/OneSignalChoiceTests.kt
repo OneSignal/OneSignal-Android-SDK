@@ -1,11 +1,7 @@
 package com.onesignal.internal
 
-import android.content.Context
-import androidx.test.core.app.ApplicationProvider.getApplicationContext
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.IOneSignal
-import com.onesignal.core.internal.features.FeatureManager
-import com.onesignal.core.internal.features.StartupFlagsCache
 import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
@@ -18,10 +14,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 @RobolectricTest
 class OneSignalChoiceTests : FunSpec({
-    fun context() = getApplicationContext<Context>()
-
-    fun cacheNeverCrashFlag() = StartupFlagsCache.write(context()) { listOf(NeverCrashKillSwitch.FLAG_KEY) }
-
     fun resetChoice() {
         ChoiceTestHook.clear()
         listOf("pendingConsentRequired", "pendingConsentGiven", "pendingDisableGmsMissingPrompt")
@@ -30,22 +22,16 @@ class OneSignalChoiceTests : FunSpec({
 
     beforeEach {
         Logging.logLevel = LogLevel.NONE
-        FeatureManager.resetStartupFlagsForTest()
-        NeverCrashKillSwitch.resetForTest()
         resetChoice()
     }
 
     afterEach {
         Logging.logLevel = LogLevel.NONE
         Logging.visualLogLevel = LogLevel.NONE
-        FeatureManager.resetStartupFlagsForTest()
-        NeverCrashKillSwitch.resetForTest()
         resetChoice()
     }
 
-    test("settings touched before init leave the implementation unchosen, so the flag still decides") {
-        cacheNeverCrashFlag()
-
+    test("settings touched before init leave the implementation uncreated") {
         OneSignalChoice.debug
         OneSignalChoice.isInitialized shouldBe false
         OneSignalChoice.consentRequired shouldBe false
@@ -53,12 +39,10 @@ class OneSignalChoiceTests : FunSpec({
         OneSignalChoice.consentGiven = true
         OneSignalChoice.disableGMSMissingPrompt = true
 
-        OneSignalChoice.resolve(context()).shouldBeInstanceOf<OneSignalImpV2>()
+        OneSignalChoice.resolve().shouldBeInstanceOf<OneSignalImpV2>()
     }
 
-    test("suspend consent accessors before init leave the implementation unchosen") {
-        cacheNeverCrashFlag()
-
+    test("suspend consent accessors before init leave the implementation uncreated") {
         OneSignalChoice.setConsentRequired(true)
         OneSignalChoice.setConsentGiven(true)
         OneSignalChoice.setDisableGMSMissingPrompt(true)
@@ -66,16 +50,15 @@ class OneSignalChoiceTests : FunSpec({
         OneSignalChoice.getConsentGiven() shouldBe true
         OneSignalChoice.getDisableGMSMissingPrompt() shouldBe true
 
-        OneSignalChoice.resolve(context()).shouldBeInstanceOf<OneSignalImpV2>()
+        OneSignalChoice.resolve().shouldBeInstanceOf<OneSignalImpV2>()
     }
 
     test("consent stashed before the implementation exists is applied to it") {
-        cacheNeverCrashFlag()
         OneSignalChoice.consentRequired = true
         OneSignalChoice.consentGiven = true
         OneSignalChoice.disableGMSMissingPrompt = true
 
-        val impl = OneSignalChoice.resolve(context())
+        val impl = OneSignalChoice.resolve()
 
         impl.consentRequired shouldBe true
         impl.consentGiven shouldBe true
@@ -83,8 +66,7 @@ class OneSignalChoiceTests : FunSpec({
     }
 
     test("a setting written after the implementation exists reaches it instead of the stash") {
-        cacheNeverCrashFlag()
-        val impl = OneSignalChoice.resolve(context())
+        val impl = OneSignalChoice.resolve()
 
         OneSignalChoice.consentGiven = true
 
@@ -92,55 +74,36 @@ class OneSignalChoiceTests : FunSpec({
         OneSignalChoice.consentGiven shouldBe true
     }
 
-    test("log levels set before the choice survive building the implementation") {
-        cacheNeverCrashFlag()
+    test("log levels set before the implementation is built survive construction") {
         Logging.logLevel = LogLevel.VERBOSE
         Logging.visualLogLevel = LogLevel.ERROR
 
-        OneSignalChoice.resolve(context())
+        OneSignalChoice.resolve()
 
         Logging.logLevel shouldBe LogLevel.VERBOSE
         Logging.visualLogLevel shouldBe LogLevel.ERROR
     }
 
     test("the first implementation is kept for the rest of the process") {
-        cacheNeverCrashFlag()
-
-        val first = OneSignalChoice.resolve(context())
-
-        OneSignalChoice.resolve() shouldBeSameInstanceAs first
-        OneSignalChoice.resolve(context()) shouldBeSameInstanceAs first
-    }
-
-    test("resolving without a context before the flag is read keeps legacy for the process") {
-        cacheNeverCrashFlag()
-
         val first = OneSignalChoice.resolve()
 
-        first.shouldBeInstanceOf<OneSignalImp>()
-        OneSignalChoice.resolve(context()) shouldBeSameInstanceAs first
+        OneSignalChoice.resolve() shouldBeSameInstanceAs first
+        OneSignalChoice.resolve() shouldBeSameInstanceAs first
     }
 
-    test("a log listener that re-enters during the choice gets the published implementation") {
-        cacheNeverCrashFlag()
+    test("a log listener that re-enters during resolve gets the published implementation") {
         val seen = CopyOnWriteArrayList<IOneSignal>()
         val listener = ILogListener { seen += OneSignalChoice.resolve() }
         Logging.addListener(listener)
         val impl =
             try {
-                OneSignalChoice.resolve(context())
+                OneSignalChoice.resolve()
             } finally {
                 Logging.removeListener(listener)
             }
 
-        // One implementation for the process: anything registered on a second one would be lost.
-        seen.size shouldBe 1
         seen.forEach { it shouldBeSameInstanceAs impl }
         OneSignalChoice.resolve() shouldBeSameInstanceAs impl
         impl.shouldBeInstanceOf<OneSignalImpV2>()
-    }
-
-    test("without the cached flag a context resolves to the legacy implementation") {
-        OneSignalChoice.resolve(context()).shouldBeInstanceOf<OneSignalImp>()
     }
 })

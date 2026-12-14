@@ -35,7 +35,7 @@ class StartupDiagnosticsTest : FunSpec({
         every { context.cacheDir } returns File("/tmp/cache")
         every { context.packageManager.getPackageInfo("com.example", 0) } returns packageInfo
 
-        val oneSignal = OneSignalImp()
+        val oneSignal = OneSignalImpV2()
         Logging.logLevel = LogLevel.NONE
         oneSignal.logStartupDiagnostics(context)
 

@@ -1,5 +1,7 @@
 package com.onesignal.internal
 
+import com.onesignal.ErrorCode
+import com.onesignal.OneSignalUserProfile
 import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
@@ -7,6 +9,10 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -100,6 +106,64 @@ class OneSignalImpV2Tests : FunSpec({
         os.updateUserJwt("", "token")
         os.updateUserJwt(null, "token")
         os.updateUserJwt("user", "")
+    }
+
+    test("composite login returns NOT_INITIALIZED when init failed") {
+        val os = OneSignalImpV2()
+        Logging.logLevel = LogLevel.NONE
+        os.gate.tryStart()
+        os.gate.complete(InitState.FAILED)
+
+        val result = runBlocking { os.login("user", OneSignalUserProfile()) }
+
+        result.isSuccess shouldBe false
+        result.error!!.first.code shouldBe ErrorCode.NOT_INITIALIZED
+        result.error!!.first.message shouldBe "'login' ignored: initWithContext failed."
+    }
+
+    test("composite login with a null externalId returns INVALID_ARGUMENT") {
+        val os = OneSignalImpV2()
+        Logging.logLevel = LogLevel.NONE
+        markInitialized(os)
+
+        val result = runBlocking { os.login(null, OneSignalUserProfile()) }
+
+        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
+        result.error!!.first.message shouldBe "login: externalId is null, so this call did not run."
+    }
+
+    test("composite login rejects a null tag value") {
+        val os = OneSignalImpV2()
+        Logging.logLevel = LogLevel.NONE
+        @Suppress("UNCHECKED_CAST")
+        val tags = mapOf("level" to null) as Map<String, String>
+
+        val result = runBlocking { os.login("user", OneSignalUserProfile(tags = tags)) }
+
+        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
+        result.error!!.first.message shouldBe "Tag keys must be non-empty and values non-null"
+    }
+
+    test("cancelling composite login while init is in progress rethrows cancellation") {
+        val os = OneSignalImpV2()
+        Logging.logLevel = LogLevel.NONE
+        os.gate.tryStart()
+        var cancelled = false
+
+        runBlocking {
+            val job =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        os.login("user", OneSignalUserProfile())
+                    } catch (e: CancellationException) {
+                        cancelled = true
+                        throw e
+                    }
+                }
+            job.cancelAndJoin()
+        }
+
+        cancelled shouldBe true
     }
 
     test("attempting logout before initWithContext is ignored without throwing") {
