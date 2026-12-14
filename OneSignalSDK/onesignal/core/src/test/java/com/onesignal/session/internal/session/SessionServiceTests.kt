@@ -153,6 +153,9 @@ private class Mocks(
     /** Creates the queue has stored, which a test clearing [enqueued] doesn't forget. */
     val storedCreates = mutableSetOf<String>()
     val flushed = mutableListOf<Operation>()
+
+    /** Earlier process deaths as pid to time, as Android reports them. */
+    val processExits = mutableListOf<Pair<Int, Long>>()
     val operationRepo: IOperationRepo =
         mockk<IOperationRepo>().also {
             every { it.enqueue(any(), any()) } answers {
@@ -186,7 +189,11 @@ private class Mocks(
             featureManager,
             identityModelStore,
             operationRepo,
-        ).also { it.launchHeartbeat = ::launchInHeartbeatScope }
+        ).also {
+            it.launchHeartbeat = ::launchInHeartbeatScope
+            it.currentPid = { CURRENT_PID }
+            it.processExitTimes = { pid -> processExits.filter { (exitPid, _) -> exitPid == pid }.map { (_, time) -> time } }
+        }
 
     var heartbeatJob: Job? = null
 
@@ -216,6 +223,8 @@ private class Mocks(
 }
 
 private const val MINUTE_MS = 60_000L
+private const val CURRENT_PID = 200
+private const val FOCUSED_PID = 100
 private const val HEARTBEAT_MS = 30 * MINUTE_MS
 
 class SessionServiceTests : FunSpec({
@@ -1608,6 +1617,230 @@ class SessionServiceTests : FunSpec({
         mocks.enqueued.filterIsInstance<CreateSessionOperation>().size shouldBe 1
     }
 
+    fun storeFocusedSession(
+        mocks: Mocks,
+        focusTime: Long,
+    ) = mocks.sessionModelStore {
+        it.isValid = true
+        it.usesSessionsApi = true
+        it.localSessionId = "local-session-id"
+        it.appId = "app-id"
+        it.onesignalId = Mocks.ONESIGNAL_ID
+        it.subscriptionId = Mocks.SUBSCRIPTION_ID
+        it.startTime = focusTime - 20 * MINUTE_MS
+        it.activeDuration = 5 * MINUTE_MS
+        it.unfocusTime = focusTime - 15 * MINUTE_MS
+        it.focusTime = focusTime
+        it.focusPid = FOCUSED_PID
+    }
+
+    test("focus saves the focused process") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        sessionModelStore.model.focusPid shouldBe CURRENT_PID
+    }
+
+    test("cold start after a kill before the unfocus was saved ends the visit when the app died") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        storeFocusedSession(mocks, focusTime)
+        val deathTime = focusTime + 10 * MINUTE_MS
+        mocks.processExits +=
+            listOf(
+                FOCUSED_PID to focusTime + 30 * MINUTE_MS,
+                FOCUSED_PID to deathTime,
+                FOCUSED_PID to focusTime - MINUTE_MS,
+            )
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 15 * MINUTE_MS
+        end.endTime shouldBe deathTime
+    }
+
+    test("background run in the next process after a kill before the unfocus was saved ends the visit when the app died") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        mocks.isInForeground = false
+        val focusTime = 1_000L
+        storeFocusedSession(mocks, focusTime)
+        val deathTime = focusTime + 10 * MINUTE_MS
+        mocks.processExits += FOCUSED_PID to deathTime
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.backgroundRun()
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 15 * MINUTE_MS
+        end.endTime shouldBe deathTime
+    }
+
+    test("background run reading process deaths doesn't end the session a cold start began meanwhile") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        val sessionModelStore = storeFocusedSession(mocks, focusTime)
+        mocks.processExits += FOCUSED_PID to focusTime + 10 * MINUTE_MS
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val readExits = sessionService.processExitTimes
+        var coldStarted = false
+        sessionService.processExitTimes = { pid ->
+            if (!coldStarted) {
+                coldStarted = true
+                sessionService.onFocus(false)
+            }
+            readExits(pid)
+        }
+
+        // When
+        sessionService.backgroundRun()
+
+        // Then
+        mocks.enqueued.filterIsInstance<UpdateSessionOperation>().filter { it.isEnd }.size shouldBe 1
+        sessionModelStore.model.isValid shouldBe true
+        sessionModelStore.model.focusTime shouldBe mocks.currentTime
+    }
+
+    test("cold start ignores the deaths of processes that didn't have the focus") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        storeFocusedSession(mocks, focusTime)
+        mocks.processExits += (FOCUSED_PID + 1) to focusTime + 3 * 24 * 60 * MINUTE_MS
+        mocks.currentTime = focusTime + 4 * 24 * 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 5 * MINUTE_MS
+        end.endTime shouldBe focusTime
+    }
+
+    test("cold start still starts the next session when reading process deaths fails") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        val sessionModelStore = storeFocusedSession(mocks, focusTime)
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.processExitTimes = { throw IllegalStateException("binder failed") }
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 5 * MINUTE_MS
+        sessionModelStore.model.isValid shouldBe true
+        sessionModelStore.model.focusTime shouldBe mocks.currentTime
+    }
+
+    test("a focus paused for consent and killed adds no time from the app's death once consent is given") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(10 * MINUTE_MS)
+        mocks.currentTime += 10 * MINUTE_MS
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.setConsentGiven(false)
+        mocks.isInForeground = true
+        sessionService.onFocus(false)
+        mocks.currentTime += 5 * MINUTE_MS
+        // Killed before the unfocus, and consent given in the next process while in the background.
+        mocks.isInForeground = false
+        mocks.setConsentGiven(true)
+        mocks.processExits += CURRENT_PID to mocks.currentTime + 60 * MINUTE_MS
+
+        // When
+        sessionService.backgroundRun()
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 10 * MINUTE_MS
+    }
+
+    test("an app killed after its unfocus was saved adds no time from its death") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(10 * MINUTE_MS)
+        mocks.currentTime += 10 * MINUTE_MS
+        val unfocusTime = mocks.currentTime
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.processExits += CURRENT_PID to unfocusTime + 60 * MINUTE_MS
+        mocks.currentTime += 120 * MINUTE_MS
+
+        // When
+        sessionService.backgroundRun()
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 10 * MINUTE_MS
+        end.endTime shouldBe unfocusTime
+    }
+
+    test("cold start ignores app deaths from before the session's last focus") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val focusTime = 1_000L
+        storeFocusedSession(mocks, focusTime)
+        mocks.processExits += FOCUSED_PID to focusTime - MINUTE_MS
+        mocks.currentTime = focusTime + 60 * MINUTE_MS
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe 5 * MINUTE_MS
+        end.endTime shouldBe focusTime
+    }
+
     test("unfocus sends no checkpoint when the duration has not grown by a whole second") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
@@ -1670,7 +1903,10 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
-            ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
+            ).also {
+                it.launchHeartbeat = { _ -> mockk(relaxed = true) }
+                it.currentPid = { CURRENT_PID }
+            }
         mocks.enqueued.clear()
         restarted.bootstrap()
         restarted.start()
@@ -1726,7 +1962,10 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
-            ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
+            ).also {
+                it.launchHeartbeat = { _ -> mockk(relaxed = true) }
+                it.currentPid = { CURRENT_PID }
+            }
         mocks.enqueued.clear()
         restarted.bootstrap()
         restarted.start()
@@ -1761,7 +2000,11 @@ class SessionServiceTests : FunSpec({
                 mocks.featureManager,
                 mocks.identityModelStore,
                 mocks.operationRepo,
-            ).also { it.launchHeartbeat = { _ -> mockk(relaxed = true) } }
+            ).also {
+                it.launchHeartbeat = { _ -> mockk(relaxed = true) }
+                it.currentPid = { CURRENT_PID }
+                it.processExitTimes = { listOf(mocks.currentTime) }
+            }
         mocks.enqueued.clear()
         restarted.bootstrap()
         restarted.start()
