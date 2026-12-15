@@ -17,7 +17,8 @@ import com.onesignal.user.internal.jwt.JwtTokenStore
  * - IV behavior inactive → always `true` (no gating; new paths run but behavior is same as old).
  * - Op opts out via `requiresJwt = false` → `true`.
  * - Anonymous op while IV active → `false` (can't authenticate without an externalId).
- * - Otherwise → `true` iff a JWT is currently stored for the op's externalId.
+ * - Otherwise → `true` iff a JWT is currently stored for the op's externalId. When none is, the
+ *   app is asked for one, as iOS does, since the op waits until a token is stored.
  */
 internal fun OperationRepo.hasValidJwtIfRequired(
     jwtTokenStore: JwtTokenStore,
@@ -26,7 +27,9 @@ internal fun OperationRepo.hasValidJwtIfRequired(
 ): Boolean {
     if (!ivBehaviorActive || !op.requiresJwt) return true
     val externalId = op.externalId ?: return false
-    return jwtTokenStore.getJwt(externalId) != null
+    if (jwtTokenStore.getJwt(externalId) != null) return true
+    jwtTokenStore.askForToken(externalId)
+    return false
 }
 
 /**

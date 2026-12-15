@@ -1,5 +1,6 @@
 package com.onesignal.user.internal.jwt
 
+import com.onesignal.common.threading.Waiter
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys
 import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.debug.LogLevel
@@ -8,6 +9,7 @@ import com.onesignal.mocks.MockPreferencesService
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 
 class JwtTokenStoreTests : FunSpec({
     beforeEach {
@@ -151,22 +153,57 @@ class JwtTokenStoreTests : FunSpec({
         updatedCalls.size shouldBe 0
     }
 
-    test("IUserJwtInvalidatedListener is NOT notified when invalidating a non-existent token") {
+    test("invalidating a user with no stored token still asks for one") {
         val store = JwtTokenStore(MockPreferencesService())
-        val invalidatedCalls = mutableListOf<String>()
-        store.addUserJwtInvalidatedListener { event -> invalidatedCalls.add(event.externalId) }
+        var firedExternalId: String? = null
+        val waiter = Waiter()
+        store.addUserJwtInvalidatedListener { event ->
+            firedExternalId = event.externalId
+            waiter.wake()
+        }
 
         store.invalidateJwt("alice")
-        Thread.sleep(50) // allow async dispatch (no-op here, but defensive)
+        waiter.waitForWake()
 
-        invalidatedCalls.isEmpty() shouldBe true
+        firedExternalId shouldBe "alice"
+    }
+
+    test("a user is asked once until a token is stored for it") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val calls = CopyOnWriteArrayList<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.putJwt("alice", "token-1")
+        store.invalidateJwt("alice")
+        store.askForToken("alice")
+        Thread.sleep(50)
+        calls shouldBe listOf("alice")
+
+        store.putJwt("alice", "token-2")
+        store.pendingTokenAsks() shouldBe emptyList()
+        store.invalidateJwt("alice")
+        Thread.sleep(50)
+        calls shouldBe listOf("alice", "alice")
+    }
+
+    test("clearAsk lets a user be asked again") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val calls = CopyOnWriteArrayList<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.askForToken("alice")
+        store.clearAsk("alice")
+        store.askForToken("alice")
+        Thread.sleep(50)
+
+        calls shouldBe listOf("alice", "alice")
     }
 
     test("throwing IUserJwtInvalidatedListener subscriber is isolated; other subscribers still fire") {
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "token-a")
         val laterCalls = mutableListOf<String>()
-        val waiter = com.onesignal.common.threading.Waiter()
+        val waiter = Waiter()
         store.addUserJwtInvalidatedListener { _ -> throw RuntimeException("boom") }
         store.addUserJwtInvalidatedListener { event ->
             laterCalls.add(event.externalId)
@@ -248,7 +285,7 @@ class JwtTokenStoreTests : FunSpec({
         store.putJwt("alice", "stale-token")
 
         var firedExternalId: String? = null
-        val waiter = com.onesignal.common.threading.Waiter()
+        val waiter = Waiter()
         store.addUserJwtInvalidatedListener { event ->
             firedExternalId = event.externalId
             waiter.wake()
@@ -260,20 +297,20 @@ class JwtTokenStoreTests : FunSpec({
         firedExternalId shouldBe "alice"
     }
 
-    test("late IUserJwtInvalidatedListener subscriber does not receive earlier events (pure pub/sub)") {
-        // Matches iOS: only listeners subscribed at the time of the fire receive the event.
+    test("a listener added later is told every ask still unanswered") {
+        // Matches iOS: an ask nobody heard is replayed when a listener is added.
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "stale-token")
-
-        // Fire before any developer listener is registered.
         store.invalidateJwt("alice")
-        Thread.sleep(50) // allow async dispatch
+        store.invalidateJwt("bob")
+        store.invalidateJwt("chris")
+        store.putJwt("chris", "fresh-token")
 
-        // Late subscriber must not receive the earlier event.
-        var lateFired = false
-        store.addUserJwtInvalidatedListener { lateFired = true }
+        val calls = CopyOnWriteArrayList<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
         Thread.sleep(50)
-        lateFired shouldBe false
+
+        calls shouldBe listOf("alice", "bob")
     }
 
     test("removeUserJwtInvalidatedListener stops further notifications") {

@@ -48,6 +48,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Mocks used by every test in this file
@@ -1592,6 +1593,28 @@ class OperationRepoTests : FunSpec({
         mocks.jwtTokenStore.getJwt("alice") shouldBe null
         // Op was re-queued (not dropped from store).
         verify(exactly = 0) { mocks.operationModelStore.remove(opId) }
+    }
+
+    test("an op held for a missing JWT asks the app for one, once") {
+        val mocks = Mocks()
+        mocks.identityVerificationService = CoreInternalMocks.identityVerificationService(
+            newCodePathsRun = true,
+            ivBehaviorActive = true,
+        )
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+
+        val asks = CopyOnWriteArrayList<String>()
+        mocks.jwtTokenStore.addUserJwtInvalidatedListener { event -> asks.add(event.externalId) }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        delay(200)
+        mocks.operationRepo.forceExecuteOperations()
+        delay(200)
+
+        asks shouldBe listOf("bob")
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
     }
 
     test("FAIL_NORETRY wakes enqueueAndAwaitResult with HTTP status and body") {
