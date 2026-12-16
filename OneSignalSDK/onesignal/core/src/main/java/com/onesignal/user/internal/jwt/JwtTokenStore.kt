@@ -102,6 +102,27 @@ class JwtTokenStore(
     }
 
     /**
+     * Like [invalidateJwt], for a request the server rejected after signing it with [rejectedJwt].
+     * A token stored while that request was in flight is kept and nothing is asked: the retry
+     * signs with it.
+     */
+    internal fun invalidateRejectedJwt(
+        externalId: String,
+        rejectedJwt: String?,
+    ) {
+        synchronized(tokens) {
+            ensureLoaded()
+            val stored = tokens[externalId]
+            if (stored != null && stored != rejectedJwt) return
+            if (stored != null) {
+                tokens.remove(externalId)
+                persist()
+            }
+        }
+        askForToken(externalId)
+    }
+
+    /**
      * Tells developer-facing subscribers that [externalId] needs a JWT, unless it was already
      * asked and no token has been stored since.
      */

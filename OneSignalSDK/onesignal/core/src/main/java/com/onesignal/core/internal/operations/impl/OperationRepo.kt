@@ -639,6 +639,9 @@ internal class OperationRepo(
                     ?: throw Exception("Could not find executor for operation ${startingOp.operation.name}")
 
             val operations = ops.map { it.operation }
+            // The token the executor signs with, so a 401 that comes back after the app stored
+            // a newer one doesn't discard it.
+            val signedWithJwt = startingOp.operation.externalId?.let { _jwtTokenStore.getJwt(it) }
             val response = executor.execute(operations)
 
             Logging.debug("OperationRepo: execute response = ${response.result}")
@@ -667,6 +670,7 @@ internal class OperationRepo(
                                 startingOp,
                                 ops,
                                 _jwtTokenStore,
+                                signedWithJwt,
                                 _identityVerificationService.ivBehaviorActive,
                                 response,
                             )

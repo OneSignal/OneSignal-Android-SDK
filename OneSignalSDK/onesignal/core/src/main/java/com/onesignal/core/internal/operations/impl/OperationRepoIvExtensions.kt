@@ -34,7 +34,7 @@ internal fun OperationRepo.hasValidJwtIfRequired(
 
 /**
  * Handles a [com.onesignal.core.internal.operations.ExecutionResult.FAIL_UNAUTHORIZED] response
- * when IV behavior is active. Invalidates the JWT for the failing op's externalId
+ * when IV behavior is active. Invalidates [signedWithJwt] for the failing op's externalId
  * and re-queues the ops (waiter wake with `false` so `enqueueAndWait`
  * callers don't hang).
  *
@@ -42,10 +42,12 @@ internal fun OperationRepo.hasValidJwtIfRequired(
  * or `false` when IV behavior is inactive or the op is anonymous (caller falls back to default
  * drop-on-fail handling).
  */
+@Suppress("LongParameterList")
 internal fun OperationRepo.handleFailUnauthorized(
     startingOp: OperationRepo.OperationQueueItem,
     ops: List<OperationRepo.OperationQueueItem>,
     jwtTokenStore: JwtTokenStore,
+    signedWithJwt: String?,
     ivBehaviorActive: Boolean,
     response: ExecutionResponse,
 ): Boolean {
@@ -56,7 +58,7 @@ internal fun OperationRepo.handleFailUnauthorized(
     // OneSignalDispatchers.launchOnDefault — the developer-facing listener invocation is
     // NOT ordered with respect to the waiter.wake below; awaiting `enqueueAndWait` callers
     // may resume before, after, or concurrent with the listener.
-    jwtTokenStore.invalidateJwt(externalId)
+    jwtTokenStore.invalidateRejectedJwt(externalId, signedWithJwt)
     Logging.info(
         "Operation execution failed with 401 Unauthorized, JWT invalidated for user: $externalId. " +
             "Operations re-queued.",

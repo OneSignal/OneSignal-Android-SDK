@@ -58,6 +58,30 @@ class JwtTokenStoreTests : FunSpec({
         store.getJwt("alice") shouldBe null
     }
 
+    test("invalidateRejectedJwt removes the rejected token, or asks when none is stored") {
+        val store = JwtTokenStore(MockPreferencesService())
+        store.putJwt("alice", "token-a")
+
+        store.invalidateRejectedJwt("alice", "token-a")
+        store.invalidateRejectedJwt("bob", null)
+
+        store.getJwt("alice") shouldBe null
+        store.pendingTokenAsks() shouldBe listOf("alice", "bob")
+    }
+
+    test("invalidateRejectedJwt keeps a token stored after the rejected one and does not ask") {
+        val store = JwtTokenStore(MockPreferencesService())
+        store.putJwt("alice", "token-a2")
+        store.putJwt("bob", "token-b")
+
+        store.invalidateRejectedJwt("alice", "token-a1")
+        store.invalidateRejectedJwt("bob", null)
+
+        store.getJwt("alice") shouldBe "token-a2"
+        store.getJwt("bob") shouldBe "token-b"
+        store.pendingTokenAsks() shouldBe emptyList()
+    }
+
     test("invalidateJwt on an absent externalId is a no-op (no crash)") {
         val store = JwtTokenStore(MockPreferencesService())
 
