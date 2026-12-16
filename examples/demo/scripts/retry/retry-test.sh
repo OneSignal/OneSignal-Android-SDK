@@ -128,13 +128,14 @@ write_rules() {
 
 cmd_fail() {
   local route="${1:-}" status="${2:-}"
-  [[ -n "$route" && -n "$status" ]] || die "usage: $0 fail <route> <status|0> [--times N] [--retry-after S] [--add]"
+  [[ -n "$route" && -n "$status" ]] || die "usage: $0 fail <route> <status|0> [--times N] [--retry-after S] [--delay S] [--add]"
   shift 2
-  local times="null" retry_after="null" add=false
+  local times="null" retry_after="null" delay="null" add=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --times) times="$2"; shift 2 ;;
       --retry-after) retry_after="\"$2\""; shift 2 ;;
+      --delay) delay="$2"; shift 2 ;;
       --add) add=true; shift ;;
       *) die "unknown option $1" ;;
     esac
@@ -146,12 +147,13 @@ cmd_fail() {
   spec="$(route_rule "$route")" || exit 1
   read -r method path <<< "$spec"
   [[ "$method" == "-" ]] && method=""
-  python3 - "$RULES" "$add" "$route" "$method" "$path" "$status" "$times" "$retry_after" > "$RULES.tmp" <<'PY'
+  python3 - "$RULES" "$add" "$route" "$method" "$path" "$status" "$times" "$retry_after" "$delay" > "$RULES.tmp" <<'PY'
 import json, sys, uuid
-rules_path, add, route, method, path, status, times, retry_after = sys.argv[1:]
+rules_path, add, route, method, path, status, times, retry_after, delay = sys.argv[1:]
 rules = json.load(open(rules_path)) if add == "true" else []
 rules.append({"id": uuid.uuid4().hex[:8], "route": route, "method": method or None, "path": path,
-              "status": int(status), "times": json.loads(times), "retry_after": json.loads(retry_after)})
+              "status": int(status), "times": json.loads(times), "retry_after": json.loads(retry_after),
+              "delay": json.loads(delay)})
 print(json.dumps(rules))
 PY
   mv "$RULES.tmp" "$RULES"
@@ -265,7 +267,7 @@ Proxy
   stop                      Stop mitmproxy and clear the device's proxy
 
 Faults (take effect immediately, no relaunch needed)
-  fail <route> <status> [--times N] [--retry-after S] [--add]
+  fail <route> <status> [--times N] [--retry-after S] [--delay S] [--add]
                             Fail matching SDK requests. Status 0 drops the connection.
                             --times N: fail N times, then pass. Default: until cleared.
                             --add: keep existing rules instead of replacing them.

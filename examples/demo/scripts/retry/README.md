@@ -35,7 +35,7 @@ cd examples/demo/scripts/retry
 
 | Command | Does |
 | --- | --- |
-| `fail <route> <status> [--times N] [--retry-after S] [--add]` | Fail matching requests. Status `0` drops the connection, like being offline. Without `--times` it fails until `clear`. `--add` keeps earlier rules. Applies right away. |
+| `fail <route> <status> [--times N] [--retry-after S] [--delay S] [--add]` | Fail matching requests. Status `0` drops the connection, like being offline. `--delay` holds each request that many seconds first, so the app can act while it is in flight. Without `--times` it fails until `clear`. `--add` keeps earlier rules. Applies right away. |
 | `clear` / `rules` | Remove or show the rules |
 | `report [regex]` | Per operation: each attempt, the gap since the previous one, and the gap expected. Also lists any SDK request sent during a Retry-After |
 | `reset-log` | Forget recorded attempts, for example between scenarios |

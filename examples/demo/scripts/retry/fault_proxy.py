@@ -7,12 +7,14 @@ pass through. Every SDK request is appended to attempts.jsonl for `retry-test.sh
 
 Rules are re-read whenever rules.json changes. Each rule:
   {"id": "<unique>", "route": "update-user", "method": "PATCH", "path": "<regex>", "status": 503,
-   "retry_after": "30", "times": 3}
-`status` 0 drops the connection (the SDK sees status 0, like being offline). `times` is how many
+   "retry_after": "30", "times": 3, "delay": 15}
+`delay` holds the request that many seconds before failing it, so the app can act while it is in
+flight. `status` 0 drops the connection (the SDK sees status 0, like being offline). `times` is how many
 matching requests fail before the rule passes them through; null fails forever. A rule keeps its
 remaining count across reloads, keyed by `id`.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -64,7 +66,7 @@ class FaultProxy:
             return rule
         return None
 
-    def request(self, flow: http.HTTPFlow):
+    async def request(self, flow: http.HTTPFlow):
         if "onesignal.com" not in flow.request.pretty_host or "SDK-Version" not in flow.request.headers:
             return
         # Timed at the request, so gaps are between sends rather than between responses.
@@ -74,6 +76,8 @@ class FaultProxy:
         flow.metadata["fault_rule"] = rule
         if rule is None:
             return
+        if rule.get("delay"):
+            await asyncio.sleep(rule["delay"])
         if rule["status"] == 0:
             self.record(flow, 0, rule)
             flow.kill()
@@ -105,12 +109,17 @@ class FaultProxy:
             "retry_after": retry_after,
             "body": hashlib.sha1(flow.request.raw_content or b"").hexdigest()[:8],
             "bearer": flow.request.headers.get("Authorization", "").startswith("Bearer "),
+            # Tells tokens apart without writing a usable one to disk.
+            "bearer_tail": flow.request.headers.get("Authorization", "")[-6:] or None,
         }
         with open(ATTEMPTS_PATH, "a") as f:
             f.write(json.dumps(entry) + "\n")
         tag = "INJECTED" if rule else "passed"
         stamp = time.strftime("%H:%M:%S", time.localtime(entry["t"]))
-        print(f"[fault] {stamp} {status:>3} {tag:<8} {flow.request.method:<6} {path} body={entry['body']}", flush=True)
+        print(
+            f"[fault] {stamp} {status:>3} {tag:<8} {flow.request.method:<6} {path} body={entry['body']} jwt=…{entry['bearer_tail']}",
+            flush=True,
+        )
 
 
 addons = [FaultProxy()]
