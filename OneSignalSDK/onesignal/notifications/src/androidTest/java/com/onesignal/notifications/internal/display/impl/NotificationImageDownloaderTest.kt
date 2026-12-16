@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -53,7 +54,7 @@ class NotificationImageDownloaderTest {
     }
 
     @Test
-    fun truncatedDownloadIsResizedAndFullDownloadIsShown() {
+    fun truncatedDownloadIsDroppedAndFullDownloadIsShown() {
         val full = download(png, sendBytes = png.size, advertisedLength = png.size, abort = false)
         assertNotNull(full)
         assertEquals(IMAGE_WIDTH, full!!.width)
@@ -61,29 +62,18 @@ class NotificationImageDownloaderTest {
         assertEquals(0, blankRows(full))
 
         val shortBody = png.size / 10
-        val trimmed = download(png, sendBytes = shortBody, advertisedLength = shortBody, abort = false)
-        assertFitted(trimmed)
-        assertFitted(download(png, sendBytes = shortBody, advertisedLength = png.size, abort = false))
-        assertFitted(download(png, sendBytes = png.size / 2, advertisedLength = png.size / 2, abort = false))
-        val aborted = download(png, sendBytes = shortBody, advertisedLength = png.size, abort = true)
-        if (aborted != null) assertFitted(aborted)
+        assertNull(download(png, sendBytes = shortBody, advertisedLength = shortBody, abort = false))
+        assertNull(download(png, sendBytes = shortBody, advertisedLength = png.size, abort = false))
+        assertNull(download(png, sendBytes = png.size / 2, advertisedLength = png.size / 2, abort = false))
+        assertNull(download(png, sendBytes = shortBody, advertisedLength = png.size, abort = true))
 
         val fullJpeg = download(jpeg, sendBytes = jpeg.size, advertisedLength = jpeg.size, abort = false)
         assertNotNull(fullJpeg)
         assertEquals(0, blankRows(fullJpeg!!))
-        val shortJpeg = download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size / 10, abort = false)
-        if (shortJpeg != null) assertEquals(0, blankRows(shortJpeg))
+        assertNull(download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size / 10, abort = false))
 
         post(1, "Before", "Partial image keeps the blank rows", BitmapFactory.decodeByteArray(png, 0, shortBody))
         post(2, "After", "Incomplete image is dropped", null)
-        post(3, "Resize", "Arrived rows scaled to fill", trimmed)
-    }
-
-    private fun assertFitted(bitmap: Bitmap?) {
-        assertNotNull(bitmap)
-        assertEquals(IMAGE_WIDTH, bitmap!!.width)
-        assertEquals(IMAGE_HEIGHT, bitmap.height)
-        assertEquals(0, blankRows(bitmap))
     }
 
     private fun download(

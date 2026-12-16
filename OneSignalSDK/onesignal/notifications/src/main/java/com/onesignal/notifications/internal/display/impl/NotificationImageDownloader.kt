@@ -23,7 +23,7 @@ internal object NotificationImageDownloader {
         }
     }
 
-    // A cut-off body still decodes. Scale the rows that arrived up to the full image size.
+    // A cut-off body still decodes to a full-size bitmap. Drop it.
     private fun present(
         body: ByteArray,
         contentLength: Int,
@@ -33,38 +33,11 @@ internal object NotificationImageDownloader {
             endedEarly ||
                 (contentLength >= 0 && body.size != contentLength) ||
                 !isCompleteImage(body)
-        val decoded = if (body.isEmpty()) null else BitmapFactory.decodeByteArray(body, 0, body.size)
-        val shown = if (decoded == null || !incomplete) decoded else fitContent(decoded)
-        if (incomplete && shown == null) {
-            Logging.warn("Could not download image! Image data ended early (${body.size} bytes)")
+        if (!incomplete) {
+            return BitmapFactory.decodeByteArray(body, 0, body.size)
         }
-        return shown
-    }
-
-    private fun fitContent(bitmap: Bitmap): Bitmap? {
-        val lastRow = lastContentRow(bitmap)
-        return when {
-            lastRow < 0 -> null
-            lastRow == bitmap.height - 1 -> bitmap
-            else -> {
-                val content = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, lastRow + 1)
-                val fitted = Bitmap.createScaledBitmap(content, bitmap.width, bitmap.height, true)
-                Logging.warn(
-                    "Resized an incomplete notification image from ${content.width}x${content.height} to ${fitted.width}x${fitted.height}",
-                )
-                fitted
-            }
-        }
-    }
-
-    private fun lastContentRow(bitmap: Bitmap): Int {
-        val row = IntArray(bitmap.width)
-        var last = -1
-        for (y in 0 until bitmap.height) {
-            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
-            if (row.any { it != 0 }) last = y
-        }
-        return last
+        Logging.warn("Could not download image! Image data ended early (${body.size} bytes)")
+        return null
     }
 
     private fun readBody(input: InputStream): Body {
