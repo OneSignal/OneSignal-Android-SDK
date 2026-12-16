@@ -1181,10 +1181,28 @@ class OperationRepoTests : FunSpec({
 
         mocks.operationRepo.loadSavedOperations()
 
-        mocks.jwtTokenStore.getJwt("alice") shouldBe "token-a"
-        mocks.jwtTokenStore.getJwt("bob") shouldBe "token-b"
-        mocks.jwtTokenStore.getJwt("chris") shouldBe null
+        val nextSession = JwtTokenStore(mocks.jwtPrefs)
+        nextSession.getJwt("alice") shouldBe "token-a"
+        nextSession.getJwt("bob") shouldBe "token-b"
+        nextSession.getJwt("chris") shouldBe null
         mocks.jwtTokenStore.pendingTokenAsks() shouldBe emptyList()
+    }
+
+    test("loadSavedOperations keeps the JWT of a user whose work was enqueued while it loaded") {
+        val mocks = Mocks()
+        JwtTokenStore(mocks.jwtPrefs).putJwt("alice", "token-a")
+        mocks.identityModelStore.model.externalId = "alice"
+        val loading = Waiter()
+        every { mocks.operationModelStore.loadOperations() } answers { runBlocking { loading.waitForWake() } }
+
+        // Like a logout while saved work loads: alice's op is enqueued, then alice stops being current.
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "alice"))
+        mocks.identityModelStore.model.externalId = null
+        loading.wake()
+        mocks.operationRepo.awaitInitialized()
+
+        JwtTokenStore(mocks.jwtPrefs).getJwt("alice") shouldBe "token-a"
     }
 
     test("a retrying operation does not block operations on other records") {

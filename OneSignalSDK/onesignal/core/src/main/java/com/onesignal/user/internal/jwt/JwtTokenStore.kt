@@ -204,6 +204,9 @@ class JwtTokenStore(
                 persist()
             }
         }
+        if (removed.isNotEmpty()) {
+            Logging.debug("JwtTokenStore: dropped JWTs for users with no remaining work: $removed")
+        }
         for (externalId in removed) {
             internalUpdateListeners.fire { it.onJwtUpdated(externalId) }
         }

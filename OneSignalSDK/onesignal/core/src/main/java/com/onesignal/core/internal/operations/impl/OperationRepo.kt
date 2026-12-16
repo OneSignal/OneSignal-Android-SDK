@@ -112,6 +112,12 @@ internal class OperationRepo(
 
     private val executorsMap: Map<String, IOperationExecutor>
     internal val queue = mutableListOf<OperationQueueItem>()
+
+    // Users of work enqueued before the JWT prune ran. That work reaches [queue] only after the
+    // prune, since both run on [scope], so the prune must keep their tokens too.
+    private val pruneLock = Any()
+    private val enqueuedBeforePrune = mutableSetOf<String>()
+    private var jwtsPruned = false
     private val inFlightLogins = mutableMapOf<String, OperationQueueItem>()
     private val waiter = WaiterWithValue<LoopWaiterMessage>()
     private var paused = false
@@ -297,6 +303,7 @@ internal class OperationRepo(
         Logging.log(LogLevel.DEBUG, "OperationRepo.enqueue(operation: $operation, flush: $flush)")
 
         operation.id = UUID.randomUUID().toString()
+        keepJwtUntilQueued(operation)
         scope.launch {
             internalEnqueue(OperationQueueItem(operation, bucket = enqueueIntoBucket), flush, true)
         }
@@ -311,6 +318,7 @@ internal class OperationRepo(
         Logging.log(LogLevel.DEBUG, "OperationRepo.enqueueAndWait(operation: $operation, force: $flush)")
 
         operation.id = UUID.randomUUID().toString()
+        keepJwtUntilQueued(operation)
         val waiter = WaiterWithValue<OperationWaitResult>()
         scope.launch {
             internalEnqueue(OperationQueueItem(operation, waiter, bucket = enqueueIntoBucket), flush, true)
@@ -943,12 +951,24 @@ internal class OperationRepo(
         initialized.complete(Unit)
     }
 
-    // Only the current user and users with queued work can still sign a request. Runs before the
-    // queue starts, so an op taken off it to execute can't be missed.
+    private fun keepJwtUntilQueued(operation: Operation) {
+        val externalId = operation.externalId ?: return
+        synchronized(pruneLock) {
+            if (!jwtsPruned) enqueuedBeforePrune.add(externalId)
+        }
+    }
+
+    // Only the current user and users with work can still sign a request. Runs before the queue
+    // starts, so no op has been taken off it to execute yet.
     private fun pruneJwtsWithoutWork() {
-        val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
-        identityModelStore.model.externalId?.let { keep.add(it) }
-        _jwtTokenStore.pruneToExternalIds(keep)
+        synchronized(pruneLock) {
+            val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
+            keep.addAll(enqueuedBeforePrune)
+            identityModelStore.model.externalId?.let { keep.add(it) }
+            _jwtTokenStore.pruneToExternalIds(keep)
+            jwtsPruned = true
+            enqueuedBeforePrune.clear()
+        }
     }
 
     companion object {
