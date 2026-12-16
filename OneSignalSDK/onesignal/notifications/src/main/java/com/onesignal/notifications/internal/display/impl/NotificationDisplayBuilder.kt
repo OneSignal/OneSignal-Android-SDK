@@ -26,7 +26,6 @@ import com.onesignal.notifications.receivers.NotificationDismissReceiver
 import org.json.JSONException
 import org.json.JSONObject
 import java.math.BigInteger
-import java.net.URL
 import java.util.Arrays
 
 internal class NotificationDisplayBuilder(
@@ -285,12 +284,7 @@ internal class NotificationDisplayBuilder(
             Logging.debug("Notification image not downloaded, privacy consent is required and not given")
             return null
         }
-        return try {
-            BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
-        } catch (t: Throwable) {
-            Logging.warn("Could not download image!", t)
-            null
-        }
+        return NotificationImageDownloader.download(location)
     }
 
     private fun getBitmap(name: String?): Bitmap? {
