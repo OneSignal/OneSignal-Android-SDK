@@ -113,11 +113,6 @@ internal class OperationRepo(
     private val executorsMap: Map<String, IOperationExecutor>
     internal val queue = mutableListOf<OperationQueueItem>()
 
-    // Users of work enqueued before the JWT prune ran. That work reaches [queue] only after the
-    // prune, since both run on [scope], so the prune must keep their tokens too.
-    private val pruneLock = Any()
-    private val enqueuedBeforePrune = mutableSetOf<String>()
-    private var jwtsPruned = false
     private val inFlightLogins = mutableMapOf<String, OperationQueueItem>()
     private val waiter = WaiterWithValue<LoopWaiterMessage>()
     private var paused = false
@@ -280,9 +275,12 @@ internal class OperationRepo(
             onJwtConfigHydrated(ivRequired)
         }
         _configModelStore.subscribe(consentChangeHandler)
+        // Work enqueued while saved work loads reaches the queue only after the JWT prune, so the
+        // prune also keeps the user who was current when loading began, in case they log out.
+        val userAtStart = identityModelStore.model.externalId
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
-            loadSavedOperations()
+            loadSavedOperations(userAtStart)
             processQueueForever()
         }
     }
@@ -303,7 +301,6 @@ internal class OperationRepo(
         Logging.log(LogLevel.DEBUG, "OperationRepo.enqueue(operation: $operation, flush: $flush)")
 
         operation.id = UUID.randomUUID().toString()
-        keepJwtUntilQueued(operation)
         scope.launch {
             internalEnqueue(OperationQueueItem(operation, bucket = enqueueIntoBucket), flush, true)
         }
@@ -318,7 +315,6 @@ internal class OperationRepo(
         Logging.log(LogLevel.DEBUG, "OperationRepo.enqueueAndWait(operation: $operation, force: $flush)")
 
         operation.id = UUID.randomUUID().toString()
-        keepJwtUntilQueued(operation)
         val waiter = WaiterWithValue<OperationWaitResult>()
         scope.launch {
             internalEnqueue(OperationQueueItem(operation, waiter, bucket = enqueueIntoBucket), flush, true)
@@ -937,7 +933,7 @@ internal class OperationRepo(
      * NOTE: Sometimes the loading might take longer than expected due to I/O reads from disk,
      *       so always ensure this is call off the main thread.
      */
-    internal fun loadSavedOperations() {
+    internal fun loadSavedOperations(userAtStart: String? = null) {
         _operationModelStore.loadOperations()
         for (operation in _operationModelStore.list().reversed()) {
             internalEnqueue(
@@ -947,28 +943,17 @@ internal class OperationRepo(
                 index = 0,
             )
         }
-        pruneJwtsWithoutWork()
+        pruneJwtsWithoutWork(userAtStart)
         initialized.complete(Unit)
-    }
-
-    private fun keepJwtUntilQueued(operation: Operation) {
-        val externalId = operation.externalId ?: return
-        synchronized(pruneLock) {
-            if (!jwtsPruned) enqueuedBeforePrune.add(externalId)
-        }
     }
 
     // Only the current user and users with work can still sign a request. Runs before the queue
     // starts, so no op has been taken off it to execute yet.
-    private fun pruneJwtsWithoutWork() {
-        synchronized(pruneLock) {
-            val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
-            keep.addAll(enqueuedBeforePrune)
-            identityModelStore.model.externalId?.let { keep.add(it) }
-            _jwtTokenStore.pruneToExternalIds(keep)
-            jwtsPruned = true
-            enqueuedBeforePrune.clear()
-        }
+    private fun pruneJwtsWithoutWork(userAtStart: String?) {
+        val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
+        userAtStart?.let { keep.add(it) }
+        identityModelStore.model.externalId?.let { keep.add(it) }
+        _jwtTokenStore.pruneToExternalIds(keep)
     }
 
     companion object {
