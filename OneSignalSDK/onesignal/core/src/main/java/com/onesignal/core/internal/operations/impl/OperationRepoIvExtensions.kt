@@ -58,11 +58,9 @@ internal fun OperationRepo.handleFailUnauthorized(
     // OneSignalDispatchers.launchOnDefault — the developer-facing listener invocation is
     // NOT ordered with respect to the waiter.wake below; awaiting `enqueueAndWait` callers
     // may resume before, after, or concurrent with the listener.
-    jwtTokenStore.invalidateRejectedJwt(externalId, signedWithJwt)
-    Logging.info(
-        "Operation execution failed with 401 Unauthorized, JWT invalidated for user: $externalId. " +
-            "Operations re-queued.",
-    )
+    val invalidated = jwtTokenStore.invalidateRejectedJwt(externalId, signedWithJwt)
+    val outcome = if (invalidated) "JWT invalidated" else "a newer JWT was stored meanwhile, retrying with it"
+    Logging.info("Operation execution failed with 401 Unauthorized, $outcome for user: $externalId. Operations re-queued.")
     // Wake enqueueAndWait callers; re-queue with waiter = null because the original waiter
     // is already woken.
     ops.forEach { it.wakeWaiters(response.toWaitResult(false)) }
