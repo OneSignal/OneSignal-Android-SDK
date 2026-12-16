@@ -2768,6 +2768,137 @@ class SessionServiceTests : FunSpec({
         (mocks.enqueued[1] as CreateSessionOperation).onesignalId shouldBe "onesignal-id-b"
     }
 
+    test("login after an anonymous session's create was sent splits the session once it resolves to an existing user") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true, externalId = null)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        sessionService.onFocus(false)
+        val localSessionId = sessionModelStore.model.localSessionId
+        mocks.switchUser("local-login", "external-id-b")
+        mocks.advanceTime(5 * MINUTE_MS)
+        mocks.currentTime += 5 * MINUTE_MS
+        mocks.enqueued.clear()
+
+        // When
+        mocks.hydrateOnesignalId("onesignal-id-b")
+
+        // Then
+        val end = mocks.enqueued[0] as UpdateSessionOperation
+        end.sessionId shouldBe localSessionId
+        end.onesignalId shouldBe Mocks.ONESIGNAL_ID
+        end.activeDuration shouldBe 6 * MINUTE_MS
+        end.endTime shouldBe mocks.currentTime
+        val create = mocks.enqueued[1] as CreateSessionOperation
+        create.localSessionId shouldNotBe localSessionId
+        create.onesignalId shouldBe "onesignal-id-b"
+        create.externalId shouldBe "external-id-b"
+        create.startTime shouldBe mocks.currentTime
+        sessionModelStore.model.keptLoginOnesignalId shouldBe null
+    }
+
+    test("login after an anonymous session's create was sent keeps the session when it resolves to the same user") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true, externalId = null)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        sessionService.onFocus(false)
+        val localSessionId = sessionModelStore.model.localSessionId
+        mocks.switchUser("local-login", "external-id-a")
+        mocks.enqueued.clear()
+
+        // When
+        mocks.hydrateOnesignalId(Mocks.ONESIGNAL_ID)
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+
+        // Then
+        val checkpoint = mocks.enqueued.single() as UpdateSessionOperation
+        checkpoint.isEnd shouldBe false
+        checkpoint.sessionId shouldBe localSessionId
+        checkpoint.onesignalId shouldBe Mocks.ONESIGNAL_ID
+        sessionModelStore.model.keptLoginOnesignalId shouldBe null
+    }
+
+    test("login resolving to an existing user in the background ends the session now and starts the next one on the next focus") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true, externalId = null)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        sessionService.onFocus(false)
+        val localSessionId = sessionModelStore.model.localSessionId
+        mocks.switchUser("local-login", "external-id-b")
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        mocks.enqueued.clear()
+
+        // When
+        mocks.hydrateOnesignalId("onesignal-id-b")
+
+        // Then
+        val end = mocks.enqueued.single() as UpdateSessionOperation
+        end.isEnd shouldBe true
+        end.sessionId shouldBe localSessionId
+        end.onesignalId shouldBe Mocks.ONESIGNAL_ID
+        mocks.flushed.last() shouldBe end
+        sessionModelStore.model.isSplitPending shouldBe true
+
+        // When
+        mocks.enqueued.clear()
+        sessionService.onFocus(false)
+
+        // Then
+        val create = mocks.enqueued.single() as CreateSessionOperation
+        create.onesignalId shouldBe "onesignal-id-b"
+        create.externalId shouldBe "external-id-b"
+    }
+
+    test("login resolving to an existing user while the session times out sends one end") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true, externalId = null)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        sessionService.onFocus(false)
+        mocks.switchUser("local-login", "external-id-b")
+        mocks.advanceTime(MINUTE_MS)
+        sessionService.onUnfocused()
+        mocks.passFocusTimeout()
+        mocks.enqueued.clear()
+
+        // When the resolve passes its checks, then waits on the lock while the timeout ends the session
+        lateinit var resolve: Thread
+        synchronized(sessionService) {
+            resolve = thread { mocks.hydrateOnesignalId("onesignal-id-b") }
+            while (resolve.state != Thread.State.BLOCKED) Thread.sleep(1)
+            // Locking is reentrant, so the end runs on this thread while the resolve waits.
+            runBlocking { sessionService.backgroundRun() }
+        }
+        resolve.join()
+
+        // Then
+        mocks.enqueued.filterIsInstance<UpdateSessionOperation>().count { it.isEnd } shouldBe 1
+    }
+
     test("logout then login under identity verification splits, then moves the next session to the new user") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)

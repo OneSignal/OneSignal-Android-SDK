@@ -67,7 +67,8 @@ import kotlin.reflect.KMutableProperty1
  * requirement is known, it stays held the same way, except at the session end.
  *
  * On a user switch, a held create moves to the new user. Otherwise a switch from a logged-in user
- * splits the session, and an anonymous user's login keeps it so it isn't counted twice.
+ * splits the session, and an anonymous user's login keeps it so it isn't counted twice. If that
+ * login turns out to be to an existing user, the session splits once the backend resolves its ID.
  *
  * Time without privacy consent is not counted: losing consent while focused counts as an unfocus,
  * and regaining it while in the foreground counts as a focus. A session that started without
@@ -174,6 +175,7 @@ internal class SessionService(
                 // Every switch makes a new local ID, so a match means a focus or split that ran after
                 // this switch already started the session from the live user.
                 if (onesignalId != null && session.onesignalId == onesignalId) return@runOnSerialIO
+                session.keptLoginOnesignalId = null
                 when {
                     session.isCreateHeld -> {
                         Logging.debug("SessionService: moving session ${session.sessionId} with its held create to the new user")
@@ -182,16 +184,38 @@ internal class SessionService(
                         session.externalId = externalId
                         if (externalId != null) releaseHeldCreate(session)
                     }
-                    session.externalId == null -> session.externalId = externalId
+                    session.externalId == null -> {
+                        session.externalId = externalId
+                        session.keptLoginOnesignalId = onesignalId?.takeIf { IDManager.isLocalId(it) }
+                    }
                     else -> handleSplit(nowMs, elapsedMs)
                 }
             }
         }
 
+        /**
+         * Splits a session kept at an anonymous user's login once the login's local ID resolves to
+         * a different user, as when the external ID already belongs to an existing user.
+         */
         override fun onModelUpdated(
             args: ModelChangedArgs,
             tag: String,
-        ) = Unit
+        ) {
+            val localId = (args.oldValue as? String)?.takeIf { args.property == IdentityConstants.ONESIGNAL_ID && IDManager.isLocalId(it) }
+            val backendId = (args.newValue as? String)?.takeUnless { IDManager.isLocalId(it) }
+            if (localId == null || backendId == null) return
+            val nowMs = time.currentTimeMillis
+            val elapsedMs = time.elapsedRealtimeMillis
+            runOnSerialIO {
+                if (!hasFocused) return@runOnSerialIO
+                val session = session?.takeIf { it.keptLoginOnesignalId == localId } ?: return@runOnSerialIO
+                session.keptLoginOnesignalId = null
+                val keptId = session.onesignalId
+                // A kept local ID has no backend ID to compare with, so the session stays kept.
+                if (keptId == null || IDManager.isLocalId(keptId) || keptId == backendId) return@runOnSerialIO
+                handleSplit(nowMs, elapsedMs)
+            }
+        }
     }
 
     /**
@@ -348,6 +372,7 @@ internal class SessionService(
                         null
                     }
                 session.isSplitPending = false
+                session.keptLoginOnesignalId = null
                 if (session.isCreateHeld) {
                     Logging.debug("SessionService: session ${session.sessionId} ended with its create held, not reporting it")
                     session.isCreateHeld = false
@@ -448,6 +473,7 @@ internal class SessionService(
         session.focusElapsedRealtime = startElapsedMs
         session.unfocusTime = null
         session.isSplitPending = false
+        session.keptLoginOnesignalId = null
         session.onesignalId =
             identityModelStore.model
                 .takeIf { it.hasProperty(IdentityConstants.ONESIGNAL_ID) }
@@ -472,7 +498,9 @@ internal class SessionService(
         nowMs: Long,
         elapsedMs: Long,
     ) {
-        val session = this.session ?: return
+        // Rechecked under the lock: callers check on the serial IO lane, and endSession can end the
+        // session from the background thread before this runs.
+        val session = this.session?.takeIf { it.isValid && it.usesSessionsApi && !it.isSplitPending } ?: return
         val counting = isFocused && !pausedForConsent
         confirmReleasedCreate(session)
         val end =

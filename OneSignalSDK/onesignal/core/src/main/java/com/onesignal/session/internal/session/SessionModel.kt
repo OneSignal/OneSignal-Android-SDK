@@ -177,12 +177,23 @@ class SessionModel : Model() {
     /**
      * The external ID of the user this session follows, null while anonymous. A login after an
      * anonymous session's create was sent sets it without moving the session, so a later switch
-     * splits.
+     * splits, as does the login itself once it resolves to an existing user.
      */
     var externalId: String?
         get() = getOptStringProperty(::externalId.name)
         set(value) {
             setOptStringProperty(::externalId.name, value)
+        }
+
+    /**
+     * The local OneSignal ID of the login that kept this anonymous session, until the backend
+     * resolves it. A login to an existing user resolves it to a different user than [onesignalId],
+     * so the session splits then.
+     */
+    var keptLoginOnesignalId: String?
+        get() = getOptStringProperty(::keptLoginOnesignalId.name)
+        set(value) {
+            setOptStringProperty(::keptLoginOnesignalId.name, value)
         }
 
     /**
