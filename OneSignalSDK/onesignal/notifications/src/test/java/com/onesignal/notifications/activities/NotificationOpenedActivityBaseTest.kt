@@ -9,8 +9,8 @@ import com.onesignal.OneSignal
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.common.threading.suspendifyOnDefault
-import com.onesignal.mocks.ChoiceTestHook
 import com.onesignal.mocks.IOMockHelper
+import com.onesignal.mocks.OneSignalRuntimeHook
 import com.onesignal.notifications.internal.open.INotificationOpenedProcessor
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -97,11 +97,11 @@ class NotificationOpenedActivityTest : FunSpec({
         val processor = mockk<INotificationOpenedProcessor>(relaxed = true)
         every { serviceProvider.getService(INotificationOpenedProcessor::class.java) } returns processor
         mockkObject(OneSignal)
-        ChoiceTestHook.install()
+        OneSignalRuntimeHook.install()
         try {
             every { OneSignal.services } returns serviceProvider
             coEvery { OneSignal.initWithContext(any()) } returns true
-            ChoiceTestHook.initResult = { true }
+            OneSignalRuntimeHook.initResult = { true }
 
             var capturedBlock: (suspend () -> Unit)? = null
             every { suspendifyOnDefault(any()) } answers { capturedBlock = firstArg() }
@@ -118,9 +118,9 @@ class NotificationOpenedActivityTest : FunSpec({
             coVerify(exactly = 1) { processor.processFromContext(activity, any()) }
             activity.isFinishing shouldBe true
         } finally {
-            ChoiceTestHook.clear()
+            OneSignalRuntimeHook.clear()
             unmockkObject(OneSignal)
-            ChoiceTestHook.install()
+            OneSignalRuntimeHook.install()
         }
     }
 
@@ -130,11 +130,11 @@ class NotificationOpenedActivityTest : FunSpec({
         val processor = mockk<INotificationOpenedProcessor>(relaxed = true)
         every { serviceProvider.getService(INotificationOpenedProcessor::class.java) } returns processor
         mockkObject(OneSignal)
-        ChoiceTestHook.install()
+        OneSignalRuntimeHook.install()
         try {
             every { OneSignal.services } returns serviceProvider
             coEvery { OneSignal.initWithContext(any()) } returns false
-            ChoiceTestHook.initResult = { false }
+            OneSignalRuntimeHook.initResult = { false }
 
             var capturedBlock: (suspend () -> Unit)? = null
             every { suspendifyOnDefault(any()) } answers { capturedBlock = firstArg() }
@@ -148,9 +148,9 @@ class NotificationOpenedActivityTest : FunSpec({
             coVerify(exactly = 0) { processor.processFromContext(any(), any()) }
             activity.isFinishing shouldBe true
         } finally {
-            ChoiceTestHook.clear()
+            OneSignalRuntimeHook.clear()
             unmockkObject(OneSignal)
-            ChoiceTestHook.install()
+            OneSignalRuntimeHook.install()
         }
     }
 
@@ -162,11 +162,11 @@ class NotificationOpenedActivityTest : FunSpec({
         every { serviceProvider.getService(INotificationOpenedProcessor::class.java) } returns processor
         coEvery { processor.processFromContext(any(), any()) } throws RuntimeException("boom")
         mockkObject(OneSignal)
-        ChoiceTestHook.install()
+        OneSignalRuntimeHook.install()
         try {
             every { OneSignal.services } returns serviceProvider
             coEvery { OneSignal.initWithContext(any()) } returns true
-            ChoiceTestHook.initResult = { true }
+            OneSignalRuntimeHook.initResult = { true }
 
             var capturedBlock: (suspend () -> Unit)? = null
             every { suspendifyOnDefault(any()) } answers { capturedBlock = firstArg() }
@@ -180,9 +180,9 @@ class NotificationOpenedActivityTest : FunSpec({
             coVerify(exactly = 1) { processor.processFromContext(activity, any()) }
             activity.isFinishing shouldBe true
         } finally {
-            ChoiceTestHook.clear()
+            OneSignalRuntimeHook.clear()
             unmockkObject(OneSignal)
-            ChoiceTestHook.install()
+            OneSignalRuntimeHook.install()
         }
     }
 })

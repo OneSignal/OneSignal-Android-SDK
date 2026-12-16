@@ -5,27 +5,37 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider.getApplicationContext
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
+import com.onesignal.IUserJwtInvalidatedListener
 import com.onesignal.common.AndroidUtils
-import com.onesignal.common.services.IServiceProvider
 import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.core.internal.config.ConfigModelStore
+import com.onesignal.core.internal.operations.IOperationRepo
+import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys.PREFS_LEGACY_APP_ID
+import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
+import com.onesignal.debug.OneSignalLogEvent
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.internal.InitGate
 import com.onesignal.internal.InitState
 import com.onesignal.internal.OneSignalImp
-import io.kotest.assertions.throwables.shouldThrow
+import com.onesignal.user.internal.UserManager
+import com.onesignal.user.internal.jwt.JwtTokenStore
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.maps.shouldContain
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.mockk.every
+import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -33,12 +43,7 @@ import java.util.concurrent.atomic.AtomicReference
 @RobolectricTest
 class SDKInitTests : FunSpec({
 
-    /**
-     * Helper function to wait for OneSignal initialization to complete.
-     * @param oneSignalImp The OneSignalImp instance to wait for
-     * @param maxAttempts Maximum number of attempts (default: 100)
-     * @param sleepMs Sleep duration between attempts in milliseconds (default: 20)
-     */
+    /** Polls until [oneSignalImp] is initialized, up to [maxAttempts] sleeps of [sleepMs]. */
     fun waitForInitialization(oneSignalImp: OneSignalImp, maxAttempts: Int = 100, sleepMs: Long = 20) {
         var attempts = 0
         while (!oneSignalImp.isInitialized && attempts < maxAttempts) {
@@ -77,7 +82,7 @@ class SDKInitTests : FunSpec({
                 }
             }
         // Daemon so a stuck waitForInit() (e.g. if a dispatch is rejected under pool pressure)
-        // can never keep the test JVM alive and trip the 6h CI timeout (SDK-4213).
+        // can never keep the test JVM alive and trip the 6h CI timeout.
         thread.isDaemon = true
         thread.start()
         thread.join(2_000)
@@ -104,49 +109,294 @@ class SDKInitTests : FunSpec({
             .commit()
     }
 
-    test("accessor instances after initWithContext without appID shows the failure reason") {
+    test("accessor after initWithContext without appID returns a default instead of throwing") {
         // Given
-        val context = getApplicationContext<Context>()
+        val context = IsolatedPrefsContext(getApplicationContext())
         val os = OneSignalImp()
 
         // When
         os.initWithContext(context)
 
         // Then
-        val ex = shouldThrow<IllegalStateException> {
-            os.user.onesignalId // Should trigger waitUntilInitInternal → throw failure message
-        }
-        // The main exception preserves the caller's stack trace
-        ex.message shouldBe "OneSignal initWithContext failed."
-        // The detailed failure reason is in the suppressed exception
-        ex.suppressed.size shouldBe 1
-        ex.suppressed[0].message shouldBe "suspendInitInternal: no appId provided or found in local storage. Please pass a valid appId to initWithContext()."
+        os.user.onesignalId shouldBe ""
+        os.isInitialized shouldBe false
 
-        // Calling initWithContext with an appID after the failure should not throw anymore
+        // A later initWithContext with an appID still initializes
         val result = os.initWithContext(context, "appID")
         waitForInitialization(os)
         result shouldBe true
         os.isInitialized shouldBe true
     }
 
-    test("OneSignal accessors throw before calling initWithContext") {
+    test("OneSignal accessors return defaults before calling initWithContext") {
         val os = OneSignalImp()
 
-        shouldThrow<IllegalStateException> {
+        os.user.onesignalId shouldBe ""
+        os.user.externalId shouldBe ""
+        os.user.getTags() shouldBe emptyMap()
+        os.user.pushSubscription.id shouldBe ""
+        os.user.pushSubscription.optedIn shouldBe false
+        os.user.addTag("key", "value")
+        os.notifications.permission shouldBe false
+        runBlocking { os.notifications.requestPermission(true) } shouldBe false
+        os.inAppMessages.paused shouldBe false
+        os.inAppMessages.addTrigger("key", "value")
+        os.session.addOutcome("outcome")
+        os.location.isShared shouldBe false
+        os.isInitialized shouldBe false
+    }
+
+    test("accessor references captured before initWithContext forward once init succeeds") {
+        val os = OneSignalImp()
+        val user = os.user
+
+        os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
+        waitForInitialization(os)
+
+        user.addTag("key", "value")
+        os.user.getTags() shouldContain ("key" to "value")
+        user.getTags() shouldContain ("key" to "value")
+    }
+
+    test("accessor references captured after a failed init forward once a retry succeeds") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.initWithContext(context, "")
+        val user = os.user
+        os.isInitialized shouldBe false
+
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+
+        user.addTag("key", "value")
+        os.user.getTags() shouldContain ("key" to "value")
+        user.getTags() shouldContain ("key" to "value")
+    }
+
+    test("a retry after a failed init does not enqueue duplicate operations") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.initWithContext(context, "")
+        os.user
+        os.isInitialized shouldBe false
+
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+        os.user.addTag("retryKey", "value")
+
+        val repo = os.getService(IOperationRepo::class.java) as OperationRepo
+        fun tagOps() = synchronized(repo.queue) { repo.queue.count { it.operation.toString().contains("retryKey") } }
+        repeat(50) { if (tagOps() == 0) Thread.sleep(20) }
+        Thread.sleep(200)
+        tagOps() shouldBe 1
+    }
+
+    test("observers and listeners registered before init are applied once init succeeds") {
+        val os = OneSignalImp()
+        os.user.addObserver(mockk(relaxed = true))
+        // Core-only test: the in-app messages module is absent, so replaying this throws and must not break init.
+        os.inAppMessages.addClickListener(mockk(relaxed = true))
+
+        os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
+        waitForInitialization(os)
+
+        (os.user as UserManager).changeHandlersNotifier.hasSubscribers shouldBe true
+        os.isInitialized shouldBe true
+    }
+
+    test("registrations queued before a failed init are kept and applied when a retry succeeds") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.user.addObserver(mockk(relaxed = true))
+
+        os.initWithContext(context, "")
+        os.user
+        os.isInitialized shouldBe false
+
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+        (os.user as UserManager).changeHandlersNotifier.hasSubscribers shouldBe true
+    }
+
+    test("calls dropped before init are summarized in one error once init succeeds; queued registrations are not") {
+        val events = CopyOnWriteArrayList<OneSignalLogEvent>()
+        val listener = ILogListener { events += it }
+        Logging.addListener(listener)
+        try {
+            val os = OneSignalImp()
+            os.user.addTag("key", "value")
+            os.user.addObserver(mockk(relaxed = true))
+            os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
+            waitForInitialization(os)
+        } finally {
+            Logging.removeListener(listener)
+        }
+
+        events.count {
+            it.level == LogLevel.ERROR &&
+                it.entry.contains("calls made before initWithContext were ignored: User.addTag. Call initWithContext first.")
+        } shouldBe 1
+    }
+
+    test("pre-init registrations are replayed before init reports success") {
+        val os = OneSignalImp()
+        var stateAtReplay: InitState? = null
+        // The in-app messages module is absent here, so its replayed call logs synchronously on the init thread.
+        val listener = ILogListener { if (it.entry.contains("Replaying 'addClickListener'")) stateAtReplay = os.gate.state }
+        Logging.addListener(listener)
+        try {
+            os.inAppMessages.addClickListener(mockk(relaxed = true))
+            os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
+            waitForInitialization(os)
+        } finally {
+            Logging.removeListener(listener)
+        }
+
+        stateAtReplay shouldBe InitState.IN_PROGRESS
+    }
+
+    test("a JWT invalidated listener added before init is replayed, and a removal before init cancels it") {
+        val os = OneSignalImp()
+        val fired = CountDownLatch(1)
+        val removedFired = CountDownLatch(1)
+        val removed = IUserJwtInvalidatedListener { removedFired.countDown() }
+        os.addUserJwtInvalidatedListener { fired.countDown() }
+        os.addUserJwtInvalidatedListener(removed)
+        os.removeUserJwtInvalidatedListener(removed)
+
+        os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
+        waitForInitialization(os)
+        val store = os.getService(JwtTokenStore::class.java)
+        store.putJwt("ext", "token")
+        store.invalidateJwt("ext")
+
+        fired.await(2, TimeUnit.SECONDS) shouldBe true
+        removedFired.await(200, TimeUnit.MILLISECONDS) shouldBe false
+    }
+
+    test("an empty appId that falls back to a cached appId logs a warning, not an error") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        context.getSharedPreferences("OneSignal", Context.MODE_PRIVATE).edit().putString(PREFS_LEGACY_APP_ID, "cachedAppId").commit()
+        val events = CopyOnWriteArrayList<OneSignalLogEvent>()
+        val listener = ILogListener { events += it }
+        Logging.addListener(listener)
+        val os = OneSignalImp()
+        try {
+            os.initWithContext(context, "")
+            waitForInitialization(os)
+        } finally {
+            Logging.removeListener(listener)
+        }
+
+        os.isInitialized shouldBe true
+        events.filter { it.level == LogLevel.ERROR && it.entry.contains("appId") } shouldBe emptyList()
+        events.count { it.level == LogLevel.WARN && it.entry.contains("Using the cached app ID") } shouldBe 1
+    }
+
+    test("a null appId uses the cached app id and names it, and a null appId with nothing cached warns and does not init") {
+        val cached = IsolatedPrefsContext(getApplicationContext())
+        cached.getSharedPreferences("OneSignal", Context.MODE_PRIVATE).edit().putString(PREFS_LEGACY_APP_ID, "cachedAppId").commit()
+        val cachedEvents = CopyOnWriteArrayList<OneSignalLogEvent>()
+        val cachedListener = ILogListener { cachedEvents += it }
+        Logging.addListener(cachedListener)
+        try {
+            val os = OneSignalImp()
+            os.initWithContext(cached, null)
+            waitForInitialization(os)
+            os.isInitialized shouldBe true
+        } finally {
+            Logging.removeListener(cachedListener)
+        }
+        cachedEvents.count { it.level == LogLevel.WARN && it.entry.contains("Using the cached app ID cachedAppId") } shouldBe 1
+
+        val missingEvents = CopyOnWriteArrayList<OneSignalLogEvent>()
+        val missingListener = ILogListener { missingEvents += it }
+        Logging.addListener(missingListener)
+        try {
+            val os = OneSignalImp()
+            os.initWithContext(IsolatedPrefsContext(getApplicationContext()), null)
+            val deadline = System.currentTimeMillis() + 2_000
+            while (os.gate.state == InitState.IN_PROGRESS && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            os.gate.state shouldBe InitState.FAILED
+            os.isInitialized shouldBe false
+        } finally {
+            Logging.removeListener(missingListener)
+        }
+        missingEvents.count { it.level == LogLevel.WARN && it.entry.contains("appId is null and no app ID is cached") } shouldBe 1
+        missingEvents.filter { it.level == LogLevel.ERROR && it.entry.contains("appId") } shouldBe emptyList()
+    }
+
+    test("an ignored call logs one error per attempt, with the failure trace, and repeats at debug") {
+        val events = CopyOnWriteArrayList<OneSignalLogEvent>()
+        val listener = ILogListener { events += it }
+        Logging.addListener(listener)
+        try {
+            val os = OneSignalImp()
+            os.user.addTag("key", "value")
+            events.filter { it.level == LogLevel.ERROR }.map { it.entry.substringAfter("] ") } shouldBe
+                listOf("'User.addTag' ignored: call initWithContext with a valid appId first.")
+
+            os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "")
             os.user
+            events.clear()
+            os.user.addTag("key", "value")
+            os.user.addTag("key", "value")
+
+            val logged = events.filter { it.entry.contains("'User.addTag'") }
+            logged.map { it.level } shouldBe listOf(LogLevel.ERROR, LogLevel.DEBUG)
+            logged[0].entry.contains("OneSignal initWithContext failed.") shouldBe true
+        } finally {
+            Logging.removeListener(listener)
         }
-        shouldThrow<IllegalStateException> {
-            os.inAppMessages
+    }
+
+    test("a consent change made after init applied the stored values is not lost") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+        os.consentRequired = true
+        os.consentGiven = false
+        os.initWithContext(context, "appId")
+        waitForInitialization(os)
+
+        // Re-enter the window between updateConfig and SUCCESS, where the setter used to write only the local copy.
+        val state = InitGate::class.java.getDeclaredField("state").apply { isAccessible = true }
+        val repo = os.getService(IOperationRepo::class.java) as OperationRepo
+        val forced = OperationRepo::class.java.getDeclaredField("forcedDuringExecute").apply { isAccessible = true }
+        synchronized(repo.queue) {
+            repo.queue.clear()
+            forced.set(repo, false)
         }
-        shouldThrow<IllegalStateException> {
-            os.session
+        state.set(os.gate, InitState.IN_PROGRESS)
+        os.consentGiven = true
+        state.set(os.gate, InitState.SUCCESS)
+
+        os.consentGiven shouldBe true
+        os.getService(ConfigModelStore::class.java).model.consentGiven shouldBe true
+        forced.get(repo) shouldBe false
+    }
+
+    test("cancelling initWithContextSuspend before init runs does not leave init stuck in progress") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        val os = OneSignalImp()
+
+        runBlocking {
+            launch {
+                cancel()
+                os.initWithContextSuspend(context, "appId")
+            }.join()
         }
-        shouldThrow<IllegalStateException> {
-            os.notifications
-        }
-        shouldThrow<IllegalStateException> {
-            os.location
-        }
+
+        os.gate.state shouldBe InitState.FAILED
+        os.initWithContext(context, "appId") shouldBe true
+        waitForInitialization(os)
+    }
+
+    test("initWithContext with a null context returns false without throwing") {
+        val os = OneSignalImp()
+
+        os.initWithContext(null, "appId") shouldBe false
+        runBlocking { os.initWithContextSuspend(null, "appId") } shouldBe false
+        os.isInitialized shouldBe false
     }
 
     test("initWithContext returns gracefully when Android user is locked") {
@@ -162,10 +412,9 @@ class SDKInitTests : FunSpec({
 
         // Then
         // Init runs asynchronously and fails the locked-storage check, transitioning to FAILED.
-        // Reading an accessor blocks until that terminal state and surfaces the failure.
-        shouldThrow<IllegalStateException> {
-            os.user.onesignalId
-        }
+        // Reading an accessor blocks until that terminal state, then returns a default.
+        os.user.onesignalId shouldBe ""
+        os.login("user")
         os.isInitialized shouldBe false
 
         unmockkObject(AndroidUtils)
@@ -191,14 +440,9 @@ class SDKInitTests : FunSpec({
 
     test("initWithContext with no appId succeeds when configModel has appId") {
         // Given
-        val context = getApplicationContext<Context>()
+        val context = IsolatedPrefsContext(getApplicationContext())
         val os = OneSignalImp()
-
-        // Clear any existing appId from previous tests by clearing SharedPreferences
         val prefs = context.getSharedPreferences("OneSignal", Context.MODE_PRIVATE)
-        prefs.edit()
-            .clear()
-            .commit()
 
         // Set up a legacy appId in SharedPreferences to simulate a previous test scenario
         // This simulates the case where a previous test has set an appId that can be resolved
@@ -214,14 +458,31 @@ class SDKInitTests : FunSpec({
         os.isInitialized shouldBe true
     }
 
-    test("initWithContext with an empty appId still initializes so later calls do not throw") {
-        val context = getApplicationContext<Context>()
+    test("initWithContext with an empty or null appId and nothing cached skips init without throwing") {
+        for (appId in listOf("", null)) {
+            // Fresh stores: buffered prefs writes from earlier tests can land after afterAny clears.
+            val context = IsolatedPrefsContext(getApplicationContext())
+            val os = OneSignalImp()
+            os.initWithContext(context, appId)
+
+            // Blocks until init reaches its terminal state, then returns a default.
+            os.user.onesignalId shouldBe ""
+            os.login("user")
+            os.isInitialized shouldBe false
+        }
+    }
+
+    test("initWithContext with an empty appId falls back to the cached appId") {
+        val context = IsolatedPrefsContext(getApplicationContext())
+        context.getSharedPreferences("OneSignal", Context.MODE_PRIVATE).edit()
+            .putString(PREFS_LEGACY_APP_ID, "cachedAppId")
+            .commit()
         val os = OneSignalImp()
 
-        os.initWithContext(context, "") shouldBe true
+        os.initWithContext(context, "")
 
         waitForInitialization(os)
-        os.login("user")
+        os.isInitialized shouldBe true
     }
 
     test("initWithContext returns immediately and completes init asynchronously") {
@@ -256,7 +517,7 @@ class SDKInitTests : FunSpec({
                 os.user // This should block until either trigger is released or timed out
             }
 
-        // Daemon so a stuck waitForInit() can never keep the test JVM alive (SDK-4213 CI hang).
+        // Daemon so a stuck waitForInit() can never keep the test JVM alive.
         accessorThread.isDaemon = true
         accessorThread.start()
         accessorThread.join(500)
@@ -310,7 +571,7 @@ class SDKInitTests : FunSpec({
                 }
             }
 
-        // Daemon so a stuck waitForInit() can never keep the test JVM alive (SDK-4213 CI hang).
+        // Daemon so a stuck waitForInit() can never keep the test JVM alive.
         accessorThread.isDaemon = true
         accessorThread.start()
         accessorThread.join(500)
@@ -496,12 +757,8 @@ class SDKInitTests : FunSpec({
     }
 
     test("initWithContext recovers when ensureApplicationServiceStarted throws synchronously") {
-        // Given: a context whose applicationContext is NOT an Application instance.
-        // ApplicationService.start does `context.applicationContext as Application`, which
-        // will throw ClassCastException — simulates restricted hosts (Robolectric custom
-        // application factories, instrumentation context wrappers, multi-process content
-        // provider init order). Without recovery, initState would be left at IN_PROGRESS
-        // forever and accessors would deadlock on suspendCompletion.await().
+        // applicationContext is not an Application, so ApplicationService.start throws ClassCastException,
+        // as in some restricted hosts. Init must still reach a terminal state.
         val baseContext = getApplicationContext<Context>()
         val brokenContext =
             object : ContextWrapper(baseContext) {
@@ -510,17 +767,11 @@ class SDKInitTests : FunSpec({
         val os = OneSignalImp()
 
         // When: synchronous failure during the bootstrap step.
-        shouldThrow<ClassCastException> {
-            os.initWithContext(brokenContext, "appId")
-        }
+        os.initWithContext(brokenContext, "appId") shouldBe false
 
-        // Then: SDK transitions to FAILED, accessor throws with the cast as suppressed cause.
-        val ex =
-            shouldThrow<IllegalStateException> {
-                os.user.onesignalId
-            }
-        ex.message shouldBe "OneSignal initWithContext failed."
-        ex.suppressed.any { it is ClassCastException } shouldBe true
+        // Then: SDK transitions to FAILED, and the accessor returns a default.
+        os.user.onesignalId shouldBe ""
+        os.isInitialized shouldBe false
 
         // And: a retry with a working context succeeds (FAILED is not "accessible",
         // so the retry legitimately re-enters init).
@@ -528,17 +779,8 @@ class SDKInitTests : FunSpec({
         waitForInitialization(os)
     }
 
-    test("accessor returns once init is SUCCESS even when the IO dispatcher is saturated (OneSignal-Flutter-SDK#1163)") {
-        // Regression test for the Flutter main-thread ANR. getServiceWithFeatureGate used to
-        // ALWAYS route through waitAndReturn -> waitForInit -> runBlocking(OneSignalDispatchers.IO),
-        // even after init had already reached SUCCESS. On Flutter's main-thread lifecycleInit that
-        // parks the UI thread on a cold-start-contended IO pool (OneSignal-Flutter-SDK#1163). The
-        // fix adds a lock-free SUCCESS fast-path, centralized in waitForInit().
-        //
-        // We reproduce the contention faithfully: saturate OneSignalDispatchers.IO so that the
-        // pre-fix runBlocking(OneSignalDispatchers.IO) would park indefinitely behind the busy
-        // workers, then assert the accessor still returns. With the fix it answers synchronously;
-        // without it the accessor thread would still be parked when we check.
+    test("accessor returns once init is SUCCESS even when the IO dispatcher is saturated") {
+        // At SUCCESS an accessor must answer without an IO worker; a busy pool must not park the main thread.
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
@@ -550,18 +792,12 @@ class SDKInitTests : FunSpec({
             val result = arrayOfNulls<Any>(1)
             runOnThreadAndWait { result[0] = os.user }
 
-            // Then: the fast-path answered synchronously and the thread finished. The pre-fix
-            // runBlocking(OneSignalDispatchers.IO) path would still be parked here.
             result[0] shouldNotBe null
         }
     }
 
-    test("login returns once init is SUCCESS even when the IO dispatcher is saturated (OneSignal-Flutter-SDK#1163)") {
-        // Companion regression test proving the SUCCESS fast-path is centralized in waitForInit(),
-        // so it covers the operation paths (login / logout / updateUserJwt / JWT listeners), not
-        // just the service accessors. login() used to route through
-        // waitForInit -> runBlocking(OneSignalDispatchers.IO) even after init reached SUCCESS, so a
-        // saturated IO pool would park the caller indefinitely.
+    test("login returns once init is SUCCESS even when the IO dispatcher is saturated") {
+        // Same as above for the operation paths (login, logout, updateUserJwt, JWT listeners).
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
@@ -573,9 +809,6 @@ class SDKInitTests : FunSpec({
             // short-circuit (the subsequent enqueue is fire-and-forget via suspendifyOnIO and does
             // not block the caller).
             runOnThreadAndWait { os.login("externalId") }
-
-            // Then: the fast-path answered synchronously and the call returned. The pre-fix
-            // runBlocking(OneSignalDispatchers.IO) path would still be parked here.
         }
     }
 
@@ -596,77 +829,6 @@ class SDKInitTests : FunSpec({
 
             results.toList() shouldBe listOf(false, false, false)
         }
-    }
-
-    // initWithContext returns while init still runs on the IO pool, so an app can call a consent
-    // setter after init has copied the stored values into the config model and before it reports
-    // SUCCESS. The setter used to write only its local copy in that window and nothing copied it
-    // again, so every consent check kept reading the old value for the rest of the session.
-    // OneSignalImpV2 has the same guard, with its own test in SDKInitV2Tests.
-    fun duringLateInit(os: OneSignalImp, block: () -> Unit) {
-        val state = OneSignalImp::class.java.getDeclaredField("initState").apply { isAccessible = true }
-        state.set(os, InitState.IN_PROGRESS)
-        try {
-            block()
-        } finally {
-            state.set(os, InitState.SUCCESS)
-        }
-    }
-
-    test("a consent withdrawal set late in init reaches the config model") {
-        val context = IsolatedPrefsContext(getApplicationContext())
-        val os = OneSignalImp()
-        os.consentRequired = true
-        os.consentGiven = true
-        os.initWithContext(context, "appId")
-        waitForInitialization(os)
-        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
-
-        duringLateInit(os) { os.consentGiven = false }
-
-        // Lost, the session would keep sending with consent withdrawn.
-        model.consentGiven shouldBe false
-        model.isAwaitingConsent shouldBe true
-    }
-
-    test("a consent requirement set late in init reaches the config model") {
-        val context = IsolatedPrefsContext(getApplicationContext())
-        val os = OneSignalImp()
-        os.initWithContext(context, "appId")
-        waitForInitialization(os)
-        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
-
-        duringLateInit(os) { os.consentRequired = true }
-
-        // Lost on a first launch, nothing would be gated for the whole session.
-        model.consentRequired shouldBe true
-        model.isAwaitingConsent shouldBe true
-    }
-
-    // updateConfig reads each stored value and then writes it to the model, under configLock. The
-    // suspend setters used to write both without the lock, so a withdrawal that landed between
-    // that read and that write was overwritten with the value updateConfig had already read.
-    test("a suspend consent setter waits for the lock that guards the copy into the config model") {
-        val context = IsolatedPrefsContext(getApplicationContext())
-        val os = OneSignalImp()
-        os.consentRequired = true
-        os.consentGiven = true
-        os.initWithContext(context, "appId")
-        waitForInitialization(os)
-        val model = (os as IServiceProvider).getService(ConfigModelStore::class.java).model
-        val configLock = OneSignalImp::class.java.getDeclaredField("configLock").apply { isAccessible = true }.get(os)
-        val setter = Thread { runBlocking { os.setConsentGiven(false) } }.apply { isDaemon = true }
-
-        synchronized(configLock) {
-            setter.start()
-            setter.join(300)
-            // Still inside the guarded section, where updateConfig would be mid-copy.
-            model.consentGiven shouldBe true
-        }
-        setter.join(2_000)
-
-        setter.isAlive shouldBe false
-        model.consentGiven shouldBe false
     }
 
     test("initWithContextSuspend returns once init is SUCCESS even when the IO dispatcher is saturated") {
@@ -751,45 +913,18 @@ class SDKInitTests : FunSpec({
         os.isInitialized shouldBe true
     }
 
-    test("login should throw exception when initWithContext is never called") {
-        // Given
+    test("login and logout are ignored without throwing when initWithContext is never called") {
         val oneSignalImp = OneSignalImp()
 
-        // When/Then - should throw exception immediately
-        val exception =
-            shouldThrow<IllegalStateException> {
-                oneSignalImp.login("testUser", null)
-            }
+        oneSignalImp.login("testUser", null)
+        oneSignalImp.logout()
+        oneSignalImp.updateUserJwt("testUser", "token")
 
-        // Should throw immediately because isInitialized is false
-        exception.message shouldBe "Must call 'initWithContext' before 'login'"
+        oneSignalImp.isInitialized shouldBe false
     }
 
-    test("logout should throw exception when initWithContext is never called") {
-        // Given
-        val oneSignalImp = OneSignalImp()
-
-        // When/Then - should throw exception immediately
-        val exception =
-            shouldThrow<IllegalStateException> {
-                oneSignalImp.logout()
-            }
-
-        // Should throw immediately because isInitialized is false
-        exception.message shouldBe "Must call 'initWithContext' before 'logout'"
-    }
-
-    // Regression test for the SessionService NPE during in-flight background init.
-    //
-    // Background: when init is in flight, internalInit() has not yet called bootstrapServices(),
-    // which means IBootstrapService implementations like SessionService have null model fields.
-    // SyncJobService re-enters via initWithContextSuspend(context, null) and then immediately
-    // calls runBackgroundServices(); if initWithContextSuspend returns true while init is still
-    // in progress (the old behavior), the loop hits SessionService.endSession() → NPE.
-    //
-    // The fix: initWithContextSuspend must suspend until init is *fully* completed, not just
-    // kicked off. This test verifies that contract by checking that os.isInitialized is true
-    // at the moment the re-entrant suspend call returns.
+    // A re-entrant caller (e.g. SyncJobService) uses services right after this returns, so it must wait
+    // for init to finish, not just start; SessionService would otherwise hit null models.
     test("initWithContextSuspend with in-flight init waits for completion before returning") {
         val context = getApplicationContext<Context>()
         val trigger = CountDownLatch(1)
@@ -819,14 +954,7 @@ class SDKInitTests : FunSpec({
             os.isInitialized shouldBe false
             firstInit.isCompleted shouldBe false
 
-            // Second caller: under the OLD behavior the synchronized(initLock) block sees
-            // state == IN_PROGRESS and returns `true` *while* internalInit() (running on the
-            // first caller) has not yet reached `initState = InitState.SUCCESS`. Under the
-            // fix, this call must suspend until the first caller fully completes init -- so
-            // that os.isInitialized is guaranteed `true` at the moment we return.
-            //
-            // We capture isInitialized at exactly the moment initWithContextSuspend returns
-            // for the second caller. Old code: false (bug). New code: true (fix).
+            // The second caller must see isInitialized == true at the moment its call returns.
             val secondInit = async(Dispatchers.IO) {
                 val result = os.initWithContextSuspend(context, "appId")
                 val initializedAtReturn = os.isInitialized
@@ -852,16 +980,7 @@ class SDKInitTests : FunSpec({
         }
     }
 
-    // Regression test for review-flagged Defect 1 (stale latch on retry-after-FAILED).
-    //
-    // Background: `suspendCompletion` was a single-shot `val CompletableDeferred<Unit>`. Once
-    // any init terminates (even FAILED), the deferred stays permanently complete -- so a
-    // re-entrant suspend caller arriving DURING a subsequent retry would `await()` on the
-    // already-completed deferred, return instantly, and read transient state (likely
-    // IN_PROGRESS -> false), silently dropping JobService work.
-    //
-    // The fix resets `suspendCompletion` whenever the synchronized(initLock) block flips state
-    // into IN_PROGRESS, and await sites local-capture the deferred under the lock.
+    // A caller arriving during a retry after FAILED must wait on the retry's signal, not the finished one.
     test("initWithContextSuspend resets latch on retry-after-FAILED") {
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
@@ -874,7 +993,6 @@ class SDKInitTests : FunSpec({
             val firstInit = os.initWithContextSuspend(context, "appId")
             firstInit shouldBe false
             os.isInitialized shouldBe false
-            // At this point the (pre-fix) single-shot `suspendCompletion` is permanently complete.
             unmockkObject(AndroidUtils)
 
             // 2. Stall a fresh retry via BlockingPrefsContext so initState sits at IN_PROGRESS.
@@ -895,9 +1013,7 @@ class SDKInitTests : FunSpec({
             os.isInitialized shouldBe false
             secondInit.isCompleted shouldBe false
 
-            // 3. Re-entrant caller. With Defect 1, it would wake immediately on the
-            //    FAILED-generation latch (still permanently complete) and return based on
-            //    transient state. With the fix, it waits on the *new* generation's latch.
+            // 3. Re-entrant caller: must wait on the retry's signal, not the finished FAILED one.
             val thirdInit = async(Dispatchers.IO) {
                 val r = os.initWithContextSuspend(context, "appId")
                 val initializedAtReturn = os.isInitialized
@@ -918,32 +1034,16 @@ class SDKInitTests : FunSpec({
         }
     }
 
-    // Regression test for review-flagged Defect 2 (indefinite hang if internalInit throws).
-    //
-    // Background: `internalInit` had no try/catch wrapping its body. An unchecked throw from
-    // initEssentials/bootstrapServices/etc. would leave initState=IN_PROGRESS forever and
-    // `suspendCompletion` uncompleted -- causing every re-entrant suspend caller (e.g.
-    // SyncJobService) to hang on `await()` indefinitely, holding its budget slot until the
-    // OS killed the worker.
-    //
-    // The fix wraps internalInit's body in try/catch, ensuring a terminal state and
-    // `notifyInitComplete()` on any throw.
+    // A throw inside init must still end the attempt, or every waiter (e.g. SyncJobService) hangs.
     test("initWithContextSuspend reaches terminal state when internalInit throws") {
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
-        // Make the very first call inside internalInit throw (mirrors the user-locked test
-        // pattern, but with a throw instead of a `false` return). This is the cheapest way to
-        // simulate "any unchecked exception during bootstrap" without coupling to specific
-        // bootstrap internals.
+        // The first call inside internalInit, so no bootstrap internals are involved.
         mockkObject(AndroidUtils)
         every { AndroidUtils.isAndroidUserUnlocked(any()) } throws RuntimeException("simulated bootstrap failure")
 
         runBlocking {
-            // Without the fix: the throw propagates out of internalInit, escapes withContext,
-            // and either fails the test outright or leaves the SDK in a deadlocked
-            // IN_PROGRESS state with `suspendCompletion` never completed.
-            // With the fix: the catch block sets FAILED + notifyInitComplete + returns false.
             val firstResult = withTimeoutOrNull(5_000) {
                 os.initWithContextSuspend(context, "appId")
             }
@@ -952,8 +1052,7 @@ class SDKInitTests : FunSpec({
 
             unmockkObject(AndroidUtils)
 
-            // State is FAILED so a retry is allowed and (per Defect 1 fix) gets a fresh latch.
-            // This also doubles as a smoke test that we didn't leak IN_PROGRESS.
+            // FAILED, so a retry is allowed and gets a fresh signal.
             val retry = withTimeoutOrNull(5_000) {
                 os.initWithContextSuspend(context, "appId")
             }
@@ -961,11 +1060,30 @@ class SDKInitTests : FunSpec({
             os.isInitialized shouldBe true
         }
     }
+
+    test("a LinkageError during init ends the attempt as FAILED instead of leaving it in progress") {
+        val context = getApplicationContext<Context>()
+        mockkObject(AndroidUtils)
+        try {
+            every { AndroidUtils.isAndroidUserUnlocked(any()) } throws NoClassDefFoundError("simulated missing class")
+
+            val suspendOs = OneSignalImp()
+            runBlocking { withTimeoutOrNull(5_000) { suspendOs.initWithContextSuspend(context, "appId") } } shouldBe false
+            suspendOs.gate.state shouldBe InitState.FAILED
+
+            val syncOs = OneSignalImp()
+            syncOs.initWithContext(context, "appId") shouldBe true
+            val deadline = System.currentTimeMillis() + 5_000
+            while (syncOs.gate.state == InitState.IN_PROGRESS && System.currentTimeMillis() < deadline) Thread.sleep(10)
+            syncOs.gate.state shouldBe InitState.FAILED
+            syncOs.user.onesignalId shouldBe ""
+        } finally {
+            unmockkObject(AndroidUtils)
+        }
+    }
 })
 
-/**
- * Simulate a context awaiting for a shared preference until the trigger is signaled
- */
+/** Shared preferences block until [unblockTrigger] is counted down. */
 class BlockingPrefsContext(
     context: Context,
     private val unblockTrigger: CountDownLatch,
@@ -975,7 +1093,16 @@ class BlockingPrefsContext(
         mode: Int,
     ): SharedPreferences {
         unblockTrigger.await()
-
         return super.getSharedPreferences(name, mode)
     }
+}
+
+/** Gives each test its own SharedPreferences files, so other tests' writes can't leak in. */
+class IsolatedPrefsContext(context: Context) : ContextWrapper(context) {
+    private val prefix = java.util.UUID.randomUUID().toString()
+
+    override fun getSharedPreferences(
+        name: String,
+        mode: Int,
+    ): SharedPreferences = super.getSharedPreferences("$prefix-$name", mode)
 }

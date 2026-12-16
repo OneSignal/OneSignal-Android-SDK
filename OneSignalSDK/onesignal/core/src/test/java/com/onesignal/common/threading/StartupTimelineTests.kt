@@ -10,14 +10,12 @@ import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.InitGate
 import com.onesignal.internal.InitState
 import com.onesignal.internal.OneSignalImp
-import com.onesignal.internal.OneSignalImpV2
 import com.onesignal.internal.SdkOperation
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldEndWith
 import io.kotest.matchers.string.shouldNotContain
-import kotlinx.coroutines.CompletableDeferred
 import org.robolectric.shadows.ShadowSystemClock
 import java.io.IOException
 import java.time.Duration
@@ -136,51 +134,24 @@ class StartupTimelineTests : FunSpec({
         summary shouldNotContain "lanes_ready_ms=-"
     }
 
-    test("init end logs the timeline once, counting main still blocked in waitForInit") {
-        val os = OneSignalImp()
-        os.setField("initState", InitState.IN_PROGRESS)
-        os.setField("suspendCompletion", CompletableDeferred<Unit>())
-        val completeInit = os.method("completeInit", InitState::class.java)
-        val lines = CopyOnWriteArrayList<String>()
-        val listener = ILogListener { if (it.entry.contains("startup_timeline")) lines += it.entry }
-        Logging.addListener(listener)
-        try {
-            thread {
-                awaitUntil { StartupTimeline.summary().contains("main_wait_ongoing=true") }
-                advance(300)
-                completeInit.invoke(os, InitState.SUCCESS)
-            }
-            os.method("waitForInit", String::class.java).invoke(os, null)
-            completeInit.invoke(os, InitState.SUCCESS)
-        } finally {
-            Logging.removeListener(listener)
-        }
-
-        lines.size shouldBe 1
-        lines[0] shouldContain "init_result=success"
-        field(lines[0], "main_waits") shouldBe 1
-        (field(lines[0], "main_wait_ms") >= 300) shouldBe true
-    }
-
     test("a log listener that throws on the timeline does not fail init") {
-        val os = OneSignalImp()
-        os.setField("initState", InitState.IN_PROGRESS)
-        os.setField("suspendCompletion", CompletableDeferred<Unit>())
+        val gate = InitGate()
+        gate.tryStart()
         val listener = ILogListener { if (it.entry.contains("startup_timeline")) throw IOException("customer") }
         Logging.addListener(listener)
         try {
-            os.method("completeInit", InitState::class.java).invoke(os, InitState.SUCCESS)
+            gate.complete(InitState.SUCCESS)
         } finally {
             Logging.removeListener(listener)
         }
 
-        os.getField("initState") shouldBe InitState.SUCCESS
+        gate.state shouldBe InitState.SUCCESS
     }
 
-    test("waitForInit before init started is not counted as main blocked") {
-        val os = OneSignalImp()
+    test("isReady before init started is not counted as main blocked") {
+        val gate = InitGate()
 
-        runCatching { os.method("waitForInit", String::class.java).invoke(os, null) }.isFailure shouldBe true
+        gate.isReady(SdkOperation.LOGIN) shouldBe false
 
         field(StartupTimeline.summary(), "main_waits") shouldBe 0
     }
@@ -204,7 +175,7 @@ class StartupTimelineTests : FunSpec({
         StartupTimeline.claimReport() shouldBe false
     }
 
-    test("a never-crash init attempt is timed from the gate and reported once") {
+    test("an init attempt is timed from the gate and reported once") {
         StartupTimeline.poolsChosen("lazy", "test")
         val gate = InitGate()
         val lines = CopyOnWriteArrayList<String>()
@@ -224,9 +195,9 @@ class StartupTimelineTests : FunSpec({
         lines[0] shouldNotContain "init_ended_ms=-"
     }
 
-    test("a never-crash init records the queue and start of its dispatched work") {
+    test("init records the queue and start of its dispatched work") {
         StartupTimeline.poolsChosen("lazy", "test")
-        val os = OneSignalImpV2()
+        val os = OneSignalImp()
 
         os.initWithContext(getApplicationContext(), "appId") shouldBe true
         awaitUntil { os.isInitialized }
@@ -237,7 +208,7 @@ class StartupTimelineTests : FunSpec({
         summary shouldContain "init_result=success"
     }
 
-    test("a retry after a failed never-crash init is timed as its own attempt") {
+    test("a retry after a failed init is timed as its own attempt") {
         StartupTimeline.poolsChosen("lazy", "test")
         val gate = InitGate()
         gate.tryStart()
@@ -271,7 +242,7 @@ class StartupTimelineTests : FunSpec({
         (field(summary, "main_wait_ms") >= 300) shouldBe true
     }
 
-    test("an ANR 30 seconds or more after a never-crash init ended carries no timeline") {
+    test("an ANR 30 seconds or more after the init gate ended carries no timeline") {
         val gate = InitGate()
         gate.tryStart()
         gate.complete(InitState.SUCCESS)
@@ -310,19 +281,6 @@ private fun awaitUntil(condition: () -> Boolean) {
         Thread.sleep(5)
     }
 }
-
-private fun OneSignalImp.getField(name: String): Any? =
-    OneSignalImp::class.java.getDeclaredField(name).apply { isAccessible = true }.get(this)
-
-private fun OneSignalImp.setField(
-    name: String,
-    value: Any,
-) = OneSignalImp::class.java.getDeclaredField(name).apply { isAccessible = true }.set(this, value)
-
-private fun OneSignalImp.method(
-    name: String,
-    vararg types: Class<*>,
-) = OneSignalImp::class.java.getDeclaredMethod(name, *types).apply { isAccessible = true }
 
 private fun advance(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
 

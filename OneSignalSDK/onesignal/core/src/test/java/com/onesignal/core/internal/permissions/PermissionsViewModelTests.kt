@@ -12,7 +12,7 @@ import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys
 import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
-import com.onesignal.mocks.ChoiceTestHook
+import com.onesignal.mocks.OneSignalRuntimeHook
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
@@ -52,14 +52,14 @@ class PermissionsViewModelTests : FunSpec({
         coEvery { fakeOneSignal.initWithContext(any()) } returns true
         every { (fakeOneSignal as IServiceProvider).getService(RequestPermissionService::class.java) } returns mockRequestService
         every { (fakeOneSignal as IServiceProvider).getService(IPreferencesService::class.java) } returns mockPrefService
-        ChoiceTestHook.publish(fakeOneSignal)
+        OneSignalRuntimeHook.publish(fakeOneSignal)
         every { mockRequestService.resultHandler } returns PermissionsResultHandler(mockRequestService, mockPrefService)
         Logging.logLevel = LogLevel.NONE
     }
 
     afterTest {
         Dispatchers.resetMain()
-        ChoiceTestHook.publish(null)
+        OneSignalRuntimeHook.publish(null)
         unmockkAll()
     }
 

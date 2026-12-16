@@ -7,7 +7,7 @@ import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Init state for [OneSignalImpV2] and the waits on it. Never throws: callers that need the SDK
+ * Init state for [OneSignalImp] and the waits on it. Never throws: callers that need the SDK
  * get `false` and a log line when init has not started or has failed.
  */
 internal class InitGate {
@@ -215,7 +215,7 @@ private suspend fun awaitAttempt(
     signal.await()
     val elapsed = System.currentTimeMillis() - startTime
     val before = operation?.let { " before '$it'" } ?: ""
-    Logging.debug("OneSignalImpV2 initialization finished$before (${state()}, took ${elapsed}ms)")
+    Logging.debug("OneSignalImp initialization finished$before (${state()}, took ${elapsed}ms)")
 }
 
 private fun target(

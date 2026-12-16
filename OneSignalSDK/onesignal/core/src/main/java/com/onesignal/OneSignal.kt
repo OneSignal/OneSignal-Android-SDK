@@ -4,12 +4,45 @@ import android.content.Context
 import com.onesignal.common.OneSignalUtils
 import com.onesignal.common.services.IServiceProvider
 import com.onesignal.debug.IDebugManager
+import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.inAppMessages.IInAppMessagesManager
-import com.onesignal.internal.OneSignalChoice
+import com.onesignal.internal.OneSignalImp
 import com.onesignal.location.ILocationManager
 import com.onesignal.notifications.INotificationsManager
 import com.onesignal.session.ISessionManager
 import com.onesignal.user.IUserManager
+
+@Volatile
+private var sdk: IOneSignal? = null
+
+private val sdkLock = Any()
+
+// Construction does not log. Tests use this to re-enter before publish, as a log listener would.
+@Volatile
+private var afterSdkConstructedForTest: (() -> Unit)? = null
+
+private fun currentSdk(): IOneSignal {
+    sdk?.let { return it }
+    val published: IOneSignal
+    synchronized(sdkLock) {
+        val current = sdk
+        published =
+            if (current != null) {
+                current
+            } else {
+                // Construction resets log levels. Put back whatever was set before it.
+                val keptLogLevel = Logging.logLevel
+                val keptVisualLogLevel = Logging.visualLogLevel
+                val impl = OneSignalImp()
+                Logging.logLevel = keptLogLevel
+                Logging.visualLogLevel = keptVisualLogLevel
+                afterSdkConstructedForTest?.invoke()
+                // sdkLock is reentrant: a log listener that called back in may have published first.
+                sdk ?: impl.also { sdk = it }
+            }
+    }
+    return published
+}
 
 /**
  * This singleton class is the entry point to the OneSignal SDK. It
@@ -28,7 +61,7 @@ object OneSignal {
      */
     @JvmStatic
     val isInitialized: Boolean
-        get() = OneSignalChoice.isInitialized
+        get() = sdk?.isInitialized ?: false
 
     /**
      * The current SDK version as a string.
@@ -39,43 +72,43 @@ object OneSignal {
 
     /**
      * The user manager, with a device-scoped user until (or if) [login] is called. Waits while init is running.
-     * Before [initWithContext] succeeds this is a stand-in: observers are attached once init succeeds, other calls are logged and ignored.
+     * Before [initWithContext] succeeds, and after it fails, this is a stand-in: observers are attached once init succeeds, other calls are logged and ignored.
      */
     @JvmStatic
     val User: IUserManager
-        get() = OneSignalChoice.resolve().user
+        get() = currentSdk().user
 
     /**
      * The session manager for accessing session-scoped management.
-     * Before [initWithContext] succeeds this is a stand-in: outcome calls are logged and ignored.
+     * Before [initWithContext] succeeds, and after it fails, this is a stand-in: outcome calls are logged and ignored.
      */
     @JvmStatic
     val Session: ISessionManager
-        get() = OneSignalChoice.resolve().session
+        get() = currentSdk().session
 
     /**
-     * The notification manager. Waits while init is running. Before [initWithContext] succeeds this is a stand-in:
+     * The notification manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
      * listeners and permission observers are attached once init succeeds, other calls are logged and ignored.
      */
     @JvmStatic
     val Notifications: INotificationsManager
-        get() = OneSignalChoice.resolve().notifications
+        get() = currentSdk().notifications
 
     /**
-     * The location manager. Waits while init is running. Before [initWithContext] succeeds this is a stand-in:
+     * The location manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
      * a value set on `isShared` is applied once init succeeds, other calls are logged and ignored.
      */
     @JvmStatic
     val Location: ILocationManager
-        get() = OneSignalChoice.resolve().location
+        get() = currentSdk().location
 
     /**
-     * The In App Messaging manager. Waits while init is running. Before [initWithContext] succeeds this is a stand-in:
+     * The In App Messaging manager. Waits while init is running. Before [initWithContext] succeeds, and after it fails, this is a stand-in:
      * listeners and `paused` are applied once init succeeds, other calls are logged and ignored.
      */
     @JvmStatic
     val InAppMessages: IInAppMessagesManager
-        get() = OneSignalChoice.resolve().inAppMessages
+        get() = currentSdk().inAppMessages
 
     /**
      * Access to debug the SDK in the additional information is required to diagnose any
@@ -85,7 +118,7 @@ object OneSignal {
      */
     @JvmStatic
     val Debug: IDebugManager
-        get() = OneSignalChoice.debug
+        get() = currentSdk().debug
 
     /**
      * Determines whether a user must consent to privacy prior
@@ -95,9 +128,9 @@ object OneSignal {
      */
     @JvmStatic
     var consentRequired: Boolean
-        get() = OneSignalChoice.consentRequired
+        get() = currentSdk().consentRequired
         set(value) {
-            OneSignalChoice.consentRequired = value
+            currentSdk().consentRequired = value
         }
 
     /**
@@ -106,9 +139,9 @@ object OneSignal {
      */
     @JvmStatic
     var consentGiven: Boolean
-        get() = OneSignalChoice.consentGiven
+        get() = currentSdk().consentGiven
         set(value) {
-            OneSignalChoice.consentGiven = value
+            currentSdk().consentGiven = value
         }
 
     /**
@@ -116,9 +149,9 @@ object OneSignal {
      */
     @JvmStatic
     var disableGMSMissingPrompt: Boolean
-        get() = OneSignalChoice.disableGMSMissingPrompt
+        get() = currentSdk().disableGMSMissingPrompt
         set(value) {
-            OneSignalChoice.disableGMSMissingPrompt = value
+            currentSdk().disableGMSMissingPrompt = value
         }
 
     /**
@@ -133,7 +166,7 @@ object OneSignal {
         context: Context?,
         appId: String?,
     ) {
-        OneSignalChoice.resolve(context).initWithContext(context, appId)
+        currentSdk().initWithContext(context, appId)
     }
 
     /**
@@ -151,7 +184,7 @@ object OneSignal {
         context: Context?,
         appId: String? = null,
     ): Boolean {
-        return OneSignalChoice.resolve(context).initWithContextSuspend(context, appId)
+        return currentSdk().initWithContextSuspend(context, appId)
     }
 
     /**
@@ -163,7 +196,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getUserSuspend(): IUserManager {
-        return OneSignalChoice.resolve().getUser()
+        return currentSdk().getUser()
     }
 
     /**
@@ -175,7 +208,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getSessionSuspend(): ISessionManager {
-        return OneSignalChoice.resolve().getSession()
+        return currentSdk().getSession()
     }
 
     /**
@@ -187,7 +220,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getNotificationsSuspend(): INotificationsManager {
-        return OneSignalChoice.resolve().getNotifications()
+        return currentSdk().getNotifications()
     }
 
     /**
@@ -199,7 +232,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getLocationSuspend(): ILocationManager {
-        return OneSignalChoice.resolve().getLocation()
+        return currentSdk().getLocation()
     }
 
     /**
@@ -211,7 +244,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getInAppMessagesSuspend(): IInAppMessagesManager {
-        return OneSignalChoice.resolve().getInAppMessages()
+        return currentSdk().getInAppMessages()
     }
 
     /**
@@ -222,7 +255,7 @@ object OneSignal {
      * @return Whether a user must consent to privacy prior to their user data being sent to OneSignal.
      */
     @JvmStatic
-    suspend fun getConsentRequiredSuspend(): Boolean = OneSignalChoice.getConsentRequired()
+    suspend fun getConsentRequiredSuspend(): Boolean = currentSdk().getConsentRequired()
 
     /**
      * Set the consent required flag in a thread-safe manner without blocking the calling thread.
@@ -234,7 +267,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setConsentRequiredSuspend(required: Boolean) {
-        OneSignalChoice.setConsentRequired(required)
+        currentSdk().setConsentRequired(required)
     }
 
     /**
@@ -247,7 +280,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getConsentGivenSuspend(): Boolean {
-        return OneSignalChoice.getConsentGiven()
+        return currentSdk().getConsentGiven()
     }
 
     /**
@@ -259,7 +292,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setConsentGivenSuspend(value: Boolean) {
-        OneSignalChoice.setConsentGiven(value)
+        currentSdk().setConsentGiven(value)
     }
 
     /**
@@ -271,7 +304,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun getDisableGMSMissingPromptSuspend(): Boolean {
-        return OneSignalChoice.getDisableGMSMissingPrompt()
+        return currentSdk().getDisableGMSMissingPrompt()
     }
 
     /**
@@ -283,7 +316,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun setDisableGMSMissingPromptSuspend(value: Boolean) {
-        OneSignalChoice.setDisableGMSMissingPrompt(value)
+        currentSdk().setDisableGMSMissingPrompt(value)
     }
 
     /**
@@ -302,10 +335,10 @@ object OneSignal {
      * subscriptions from the current user (if there is one) to the newly logged in user.  This is
      * because both Push and IAM are owned by the device.
      *
-     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so. The legacy SDK throws NullPointerException for a null externalId.
+     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
      */
     @JvmStatic
-    fun login(externalId: String?) = OneSignalChoice.resolve().login(externalId)
+    fun login(externalId: String?) = currentSdk().login(externalId)
 
     /**
      * Login to OneSignal under the user identified by the [externalId] provided. The act of
@@ -323,7 +356,7 @@ object OneSignal {
      * subscriptions from the current user (if there is one) to the newly logged in user.  This is
      * because both Push and IAM are owned by the device.
      *
-     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so. The legacy SDK throws NullPointerException for a null externalId.
+     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
      * @param jwtBearerToken The optional JWT bearer token generated by your backend to establish
      * trust for the login operation.  Required when identity verification has been enabled. See
      * [Identity Verification | OneSignal](https://documentation.onesignal.com/docs/identity-verification)
@@ -332,7 +365,7 @@ object OneSignal {
     fun login(
         externalId: String?,
         jwtBearerToken: String? = null,
-    ) = OneSignalChoice.resolve().login(externalId, jwtBearerToken)
+    ) = currentSdk().login(externalId, jwtBearerToken)
 
     /**
      * Logout the user previously logged in via [login]. The [User] property now references
@@ -341,7 +374,7 @@ object OneSignal {
      * data is not cleared.
      */
     @JvmStatic
-    fun logout() = OneSignalChoice.resolve().logout()
+    fun logout() = currentSdk().logout()
 
     /**
      * Update the JWT bearer token associated with [externalId]. Use this when your backend
@@ -349,14 +382,14 @@ object OneSignal {
      * [IUserJwtInvalidatedListener.onUserJwtInvalidated] callback). Stores the JWT and
      * wakes the operation queue so any deferred ops can dispatch with the fresh token.
      *
-     * @param externalId The external ID the JWT belongs to. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so. The legacy SDK throws NullPointerException for a null externalId.
-     * @param token The new JWT bearer token issued by your backend. Required: null or empty is ignored and logged. The legacy SDK throws NullPointerException for a null token.
+     * @param externalId The external ID the JWT belongs to. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
+     * @param token The new JWT bearer token issued by your backend. Required: null or empty is ignored and logged.
      */
     @JvmStatic
     fun updateUserJwt(
         externalId: String?,
         token: String?,
-    ) = OneSignalChoice.resolve().updateUserJwt(externalId, token)
+    ) = currentSdk().updateUserJwt(externalId, token)
 
     /**
      * Subscribe a listener for JWT-invalidated events. Fires on a background thread when
@@ -369,12 +402,12 @@ object OneSignal {
      */
     @JvmStatic
     fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        OneSignalChoice.resolve().addUserJwtInvalidatedListener(listener)
+        currentSdk().addUserJwtInvalidatedListener(listener)
 
     /** Unsubscribe a listener previously registered via [addUserJwtInvalidatedListener]. */
     @JvmStatic
     fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        OneSignalChoice.resolve().removeUserJwtInvalidatedListener(listener)
+        currentSdk().removeUserJwtInvalidatedListener(listener)
 
     /**
      * Used to initialize the SDK when driven through user action. It is assumed [initWithContext]
@@ -385,7 +418,7 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun initWithContext(context: Context?): Boolean {
-        return OneSignalChoice.resolve(context).initWithContext(context)
+        return currentSdk().initWithContext(context)
     }
 
     /**
@@ -407,7 +440,7 @@ object OneSignal {
      * subscriptions from the current user (if there is one) to the newly logged in user.  This is
      * because both Push and IAM are owned by the device.
      *
-     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so. The legacy SDK throws NullPointerException for a null externalId.
+     * @param externalId The external ID of the user to log in. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
      * @param jwtBearerToken The optional JWT bearer token generated by your backend to establish
      * trust for the login operation.  Required when identity verification has been enabled. See
      * [Identity Verification | OneSignal](https://documentation.onesignal.com/docs/identity-verification)
@@ -417,7 +450,7 @@ object OneSignal {
         externalId: String?,
         jwtBearerToken: String? = null,
     ) {
-        OneSignalChoice.resolve().loginSuspend(externalId, jwtBearerToken)
+        currentSdk().loginSuspend(externalId, jwtBearerToken)
     }
 
     /**
@@ -431,7 +464,7 @@ object OneSignal {
         externalId: String?,
         profile: OneSignalUserProfile,
         jwtBearerToken: String? = null,
-    ): OneSignalResult<LoginData> = OneSignalChoice.resolve().login(externalId, profile, jwtBearerToken)
+    ): OneSignalResult<LoginData> = currentSdk().login(externalId, profile, jwtBearerToken)
 
     /**
      * Logout the current user without blocking the calling thread.
@@ -444,22 +477,22 @@ object OneSignal {
      */
     @JvmStatic
     suspend fun logoutSuspend() {
-        OneSignalChoice.resolve().logoutSuspend()
+        currentSdk().logoutSuspend()
     }
 
     /**
      * Update the JWT bearer token associated with [externalId] without blocking the calling
      * thread. Suspend-safe version of [updateUserJwt].
      *
-     * @param externalId The external ID the JWT belongs to. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so. The legacy SDK throws NullPointerException for a null externalId.
-     * @param token The new JWT bearer token issued by your backend. Required: null or empty is ignored and logged. The legacy SDK throws NullPointerException for a null token.
+     * @param externalId The external ID the JWT belongs to. Required: null or empty is ignored and logged. While the SDK is not initialized, the log says so.
+     * @param token The new JWT bearer token issued by your backend. Required: null or empty is ignored and logged.
      */
     @JvmStatic
     suspend fun updateUserJwtSuspend(
         externalId: String?,
         token: String?,
     ) {
-        OneSignalChoice.resolve().updateUserJwtSuspend(externalId, token)
+        currentSdk().updateUserJwtSuspend(externalId, token)
     }
 
     /**
@@ -469,7 +502,7 @@ object OneSignal {
      * THIS IS AN INTERNAL INTERFACE AND SHOULD NOT BE USED DIRECTLY.
      */
     val services: IServiceProvider
-        get() = OneSignalChoice.resolve() as IServiceProvider
+        get() = currentSdk() as IServiceProvider
 
     /**
      * Inline function to retrieve a specific service.
