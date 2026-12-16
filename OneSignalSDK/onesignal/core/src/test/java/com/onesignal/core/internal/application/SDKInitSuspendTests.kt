@@ -5,6 +5,8 @@ import androidx.test.core.app.ApplicationProvider.getApplicationContext
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.ErrorCode
 import com.onesignal.OneSignalUserProfile
+import com.onesignal.common.threading.DispatcherTestHooks
+import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.OneSignalImp
@@ -166,13 +168,22 @@ class SDKInitSuspendTests : FunSpec({
 
     test("suspend consent accessors work before initWithContext") {
         val oneSignalImp = OneSignalImp()
-
-        runBlocking {
-            oneSignalImp.setConsentRequired(true)
-            oneSignalImp.setConsentGiven(true)
-            oneSignalImp.getConsentRequired() shouldBe true
-            oneSignalImp.getConsentGiven() shouldBe true
-            oneSignalImp.getDisableGMSMissingPrompt() shouldBe false
+        OneSignalDispatchers.unpublishPoolsForTest()
+        var chosePools = false
+        DispatcherTestHooks.beforePoolChoice = { chosePools = true }
+        try {
+            runBlocking {
+                oneSignalImp.getDisableGMSMissingPrompt() shouldBe false
+                oneSignalImp.setConsentRequired(true)
+                oneSignalImp.setConsentGiven(true)
+                oneSignalImp.setDisableGMSMissingPrompt(true)
+                oneSignalImp.getConsentRequired() shouldBe true
+                oneSignalImp.getConsentGiven() shouldBe true
+                oneSignalImp.getDisableGMSMissingPrompt() shouldBe true
+            }
+            chosePools shouldBe false
+        } finally {
+            DispatcherTestHooks.beforePoolChoice = null
         }
     }
 })

@@ -219,6 +219,8 @@ internal class OneSignalImp : IOneSignal,
 
     @Volatile
     private var _consentGiven: Boolean? = null
+
+    @Volatile
     private var _disableGMSMissingPrompt: Boolean? = null
 
     // Guards the pre-init fields above and [configApplied], so a setter racing updateConfig is never lost.
@@ -613,14 +615,17 @@ internal class OneSignalImp : IOneSignal,
     override suspend fun setDisableGMSMissingPrompt(value: Boolean) = afterInit(SdkOperation.SET_DISABLE_GMS_MISSING_PROMPT) { disableGMSMissingPrompt = value }
 
     // Waits out an in-progress init so a value set now is not lost between updateConfig and SUCCESS.
+    // Before any attempt the value is local: choosing the IO pool here would latch it with no context.
     private suspend fun <T> afterInit(
         operation: SdkOperation,
         block: () -> T,
-    ): T =
-        withContext(ioDispatcher) {
+    ): T {
+        if (gate.state == InitState.NOT_STARTED) return block()
+        return withContext(ioDispatcher) {
             gate.await(operation)
             block()
         }
+    }
 
     override suspend fun initWithContextSuspend(
         context: Context?,

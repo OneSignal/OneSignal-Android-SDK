@@ -17,6 +17,10 @@ private var sdk: IOneSignal? = null
 
 private val sdkLock = Any()
 
+// Construction does not log. Tests use this to re-enter before publish, as a log listener would.
+@Volatile
+private var afterSdkConstructedForTest: (() -> Unit)? = null
+
 private fun currentSdk(): IOneSignal {
     sdk?.let { return it }
     val published: IOneSignal
@@ -32,6 +36,7 @@ private fun currentSdk(): IOneSignal {
                 val impl = OneSignalImp()
                 Logging.logLevel = keptLogLevel
                 Logging.visualLogLevel = keptVisualLogLevel
+                afterSdkConstructedForTest?.invoke()
                 // sdkLock is reentrant: a log listener that called back in may have published first.
                 sdk ?: impl.also { sdk = it }
             }
@@ -56,7 +61,7 @@ object OneSignal {
      */
     @JvmStatic
     val isInitialized: Boolean
-        get() = currentSdk().isInitialized
+        get() = sdk?.isInitialized ?: false
 
     /**
      * The current SDK version as a string.
