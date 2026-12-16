@@ -779,6 +779,55 @@ class LoginUserOperationExecutorTests : FunSpec({
         }
     }
 
+    for ((externalId, isCurrentUser, sendsPush) in listOf(
+        Triple("externalId-A", false, false),
+        Triple("externalId-A", true, true),
+        Triple(null, false, true),
+    )) {
+        test("create user for externalId=$externalId, current=$isCurrentUser sends push: $sendsPush") {
+            val mockUserBackendService = mockk<IUserBackendService>()
+            val sentSubscriptions = slot<List<SubscriptionObject>>()
+            coEvery { mockUserBackendService.createUser(any(), any(), capture(sentSubscriptions), any()) } returns
+                CreateUserResponse(mapOf(IdentityConstants.ONESIGNAL_ID to remoteOneSignalId), PropertiesObject(), listOf())
+            val mockIdentityModelStore = MockHelper.identityModelStore()
+            val identityModel = IdentityModel()
+            identityModel.onesignalId = if (isCurrentUser) localOneSignalId else "local-onesignalId-of-user-B"
+            every { mockIdentityModelStore.model } returns identityModel
+            val mockSubscriptionsModelStore = mockk<SubscriptionModelStore>()
+            every { mockSubscriptionsModelStore.get(any()) } returns null
+
+            val loginUserOperationExecutor =
+                LoginUserOperationExecutor(
+                    mockk<IdentityOperationExecutor>(),
+                    AndroidMockHelper.applicationService(),
+                    MockHelper.deviceService(),
+                    mockUserBackendService,
+                    mockIdentityModelStore,
+                    MockHelper.propertiesModelStore(),
+                    mockSubscriptionsModelStore,
+                    MockHelper.configModelStore(),
+                    MockHelper.languageContext(),
+                    getJwtTokenStore(), getIdentityVerificationService(), mockk<com.onesignal.common.consistency.models.IConsistencyManager>(relaxed = true),
+                )
+            val operations =
+                listOf<Operation>(
+                    LoginUserOperation(appId, localOneSignalId, externalId, null),
+                    CreateSubscriptionOperation(
+                        appId, localOneSignalId, null, localSubscriptionId1, SubscriptionType.PUSH, true, "pushToken1", SubscriptionStatus.SUBSCRIBED,
+                    ),
+                    CreateSubscriptionOperation(
+                        appId, localOneSignalId, null, localSubscriptionId2, SubscriptionType.EMAIL, true, "name@company.com", SubscriptionStatus.SUBSCRIBED,
+                    ),
+                )
+
+            loginUserOperationExecutor.execute(operations).result shouldBe ExecutionResult.SUCCESS
+
+            val sentTypes = sentSubscriptions.captured.map { it.type }
+            sentTypes.contains(SubscriptionObjectType.ANDROID_PUSH) shouldBe sendsPush
+            sentTypes.contains(SubscriptionObjectType.EMAIL) shouldBe true
+        }
+    }
+
     test("creating user will provide local to remote translations") {
         // Given
         val mockUserBackendService = mockk<IUserBackendService>()

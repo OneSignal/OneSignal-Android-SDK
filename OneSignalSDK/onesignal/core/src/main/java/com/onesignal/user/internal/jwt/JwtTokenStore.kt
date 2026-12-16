@@ -19,16 +19,28 @@ import org.json.JSONObject
  * Notifies two distinct audiences on JWT changes:
  *  - SDK-internal subscribers via [IJwtUpdateListener] ([addInternalUpdateListener]).
  *  - Developer-facing subscribers via [IUserJwtInvalidatedListener]
- *    ([addUserJwtInvalidatedListener]). Pure pub/sub: only listeners subscribed at the time
- *    of [invalidateJwt] receive the event. Matches iOS — no buffering for late subscribers.
+ *    ([addUserJwtInvalidatedListener]), asked once per externalId until a token is stored for it.
+ *    Like iOS, a listener added later is told every ask still unanswered. Asks are kept in memory
+ *    only, so a new session asks again for work that is still waiting on a token.
  */
+@Suppress("TooManyFunctions") // token storage plus the iOS-style ask bookkeeping
 class JwtTokenStore(
     private val _prefs: IPreferencesService,
 ) {
     private val tokens: MutableMap<String, String> = mutableMapOf()
     private var isLoaded: Boolean = false
     private val internalUpdateListeners = EventProducer<IJwtUpdateListener>()
-    private val publicInvalidatedListeners = EventProducer<IUserJwtInvalidatedListener>()
+
+    // Guarded by `tokens`, like the asks, so a listener added while an ask is being delivered is
+    // told about it exactly once: by that delivery or by its own replay, never both.
+    private val publicInvalidatedListeners = mutableListOf<IUserJwtInvalidatedListener>()
+
+    // externalId -> number of the ask still unanswered for it.
+    private val askedForToken = LinkedHashMap<String, Long>()
+    private var lastAskNumber = 0L
+
+    // Tests swap this to choose when deliveries run.
+    internal var launchDelivery: (suspend () -> Unit) -> Unit = { OneSignalDispatchers.launchOnDefault(it) }
 
     /** Subscribes an SDK-internal listener notified when a stored JWT changes. */
     fun addInternalUpdateListener(listener: IJwtUpdateListener) = internalUpdateListeners.subscribe(listener)
@@ -36,13 +48,23 @@ class JwtTokenStore(
     /** Unsubscribes a previously added SDK-internal [IJwtUpdateListener]. */
     fun removeInternalUpdateListener(listener: IJwtUpdateListener) = internalUpdateListeners.unsubscribe(listener)
 
-    /** Subscribes a developer-facing listener notified when a JWT is invalidated. */
-    fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        publicInvalidatedListeners.subscribe(listener)
+    /** Subscribes a developer-facing listener and replays every ask still unanswered to it. */
+    fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
+        val pending =
+            synchronized(tokens) {
+                publicInvalidatedListeners.add(listener)
+                askedForToken.toMap()
+            }
+        if (pending.isEmpty()) return
+        launchDelivery {
+            for ((externalId, askNumber) in pending) deliverAsk(listener, externalId, askNumber)
+        }
+    }
 
     /** Unsubscribes a previously added developer-facing [IUserJwtInvalidatedListener]. */
-    fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        publicInvalidatedListeners.unsubscribe(listener)
+    fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
+        synchronized(tokens) { publicInvalidatedListeners.remove(listener) }
+    }
 
     /** Returns the JWT stored for [externalId], or `null` if none is held. */
     fun getJwt(externalId: String): String? {
@@ -63,6 +85,7 @@ class JwtTokenStore(
             ensureLoaded()
             changed = tokens[externalId] != jwt
             tokens[externalId] = jwt
+            askedForToken.remove(externalId)
             if (changed) {
                 persist()
             }
@@ -73,34 +96,94 @@ class JwtTokenStore(
     }
 
     /**
-     * Removes the JWT for [externalId] and notifies developer-facing subscribers via
-     * [IUserJwtInvalidatedListener]. Surfaced to the developer as "your JWT is no
-     * longer valid; please refresh." Don't call from internal cleanup paths (logout, user
+     * Removes the JWT for [externalId] and asks the app for a new one through
+     * [IUserJwtInvalidatedListener]. Don't call from internal cleanup paths (logout, user
      * switch) — use a different mechanism if you need to clear without notifying the app.
      */
     fun invalidateJwt(externalId: String) {
-        val existed: Boolean
         synchronized(tokens) {
             ensureLoaded()
-            existed = tokens.remove(externalId) != null
-            if (existed) {
+            if (tokens.remove(externalId) != null) {
                 persist()
             }
         }
-        if (existed) {
-            // Dispatch developer-facing event on a background thread so the SDK's internal
-            // thread (op-repo / HYDRATE paths) doesn't run app code synchronously.
-            // Per-subscriber try/catch so one throwing listener doesn't break others or
-            // propagate up into the operation queue (would otherwise drop the failing op).
-            OneSignalDispatchers.launchOnDefault {
-                publicInvalidatedListeners.fire { listener ->
-                    runCatching { listener.onUserJwtInvalidated(UserJwtInvalidatedEvent(externalId)) }
-                        .onFailure { ex ->
-                            Logging.warn("JwtTokenStore: IUserJwtInvalidatedListener threw for externalId=$externalId", ex)
-                        }
-                }
+        askForToken(externalId)
+    }
+
+    /**
+     * Like [invalidateJwt], for a request the server rejected after signing it with [rejectedJwt].
+     * A token stored while that request was in flight is kept and nothing is asked: the retry
+     * signs with it. Returns `false` in that case.
+     */
+    internal fun invalidateRejectedJwt(
+        externalId: String,
+        rejectedJwt: String?,
+    ): Boolean {
+        synchronized(tokens) {
+            ensureLoaded()
+            val stored = tokens[externalId]
+            if (stored != null && stored != rejectedJwt) return false
+            if (stored != null) {
+                tokens.remove(externalId)
+                persist()
             }
         }
+        askForToken(externalId)
+        return true
+    }
+
+    /**
+     * Tells developer-facing subscribers that [externalId] needs a JWT, unless it was already
+     * asked and no token has been stored since.
+     */
+    internal fun askForToken(externalId: String) {
+        val askNumber: Long
+        val listeners: List<IUserJwtInvalidatedListener>
+        synchronized(tokens) {
+            if (externalId in askedForToken) return
+            askNumber = ++lastAskNumber
+            askedForToken[externalId] = askNumber
+            listeners = publicInvalidatedListeners.toList()
+        }
+        if (listeners.isEmpty()) return
+        // On a background thread so the SDK's internal thread (op-repo / HYDRATE paths) doesn't
+        // run app code synchronously.
+        launchDelivery {
+            for (listener in listeners) deliverAsk(listener, externalId, askNumber)
+        }
+    }
+
+    /** Skips an ask answered or replaced since it was made, and a listener removed since. */
+    private fun deliverAsk(
+        listener: IUserJwtInvalidatedListener,
+        externalId: String,
+        askNumber: Long,
+    ) {
+        val stillWanted =
+            synchronized(tokens) {
+                askedForToken[externalId] == askNumber && listener in publicInvalidatedListeners
+            }
+        if (stillWanted) notifyListener(listener, externalId)
+    }
+
+    /** Lets [externalId] be asked again even though no token was stored. */
+    internal fun clearAsk(externalId: String) {
+        synchronized(tokens) { askedForToken.remove(externalId) }
+    }
+
+    /** External IDs asked for a token that have not had one stored since. */
+    internal fun pendingTokenAsks(): List<String> = synchronized(tokens) { askedForToken.keys.toList() }
+
+    // A throwing listener must not break the others or reach the operation queue, which would
+    // drop the failing op.
+    private fun notifyListener(
+        listener: IUserJwtInvalidatedListener,
+        externalId: String,
+    ) {
+        runCatching { listener.onUserJwtInvalidated(UserJwtInvalidatedEvent(externalId)) }
+            .onFailure { ex ->
+                Logging.warn("JwtTokenStore: IUserJwtInvalidatedListener threw for externalId=$externalId", ex)
+            }
     }
 
     /** Drops JWTs whose externalId isn't in [activeIds]. Call on cold start to bound growth. */

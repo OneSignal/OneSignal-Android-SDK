@@ -397,8 +397,9 @@ object OneSignal {
      * a 401 from the OneSignal backend). Apps should respond by fetching a fresh JWT from
      * their backend and supplying it via [updateUserJwt].
      *
-     * Pure pub/sub: only listeners subscribed at the time of the invalidation receive the
-     * event. Subscribe early (e.g. in `Application.onCreate`) to avoid missing events.
+     * Also fires when a user's requests are waiting on a JWT and none is stored, such as
+     * after a login without one. Each user is asked once until a JWT is supplied for them.
+     * A listener added later is told about every user still waiting on one.
      */
     @JvmStatic
     fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =

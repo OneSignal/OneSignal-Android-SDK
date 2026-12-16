@@ -48,6 +48,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Mocks used by every test in this file
@@ -1592,6 +1593,60 @@ class OperationRepoTests : FunSpec({
         mocks.jwtTokenStore.getJwt("alice") shouldBe null
         // Op was re-queued (not dropped from store).
         verify(exactly = 0) { mocks.operationModelStore.remove(opId) }
+    }
+
+    test("FAIL_UNAUTHORIZED keeps a JWT stored while the request was in flight and retries with it") {
+        val mocks = Mocks()
+        mocks.identityVerificationService = CoreInternalMocks.identityVerificationService(
+            newCodePathsRun = true,
+            ivBehaviorActive = true,
+        )
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+        mocks.jwtTokenStore.putJwt("alice", "stale-token")
+        val signedWith = CopyOnWriteArrayList<String?>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            signedWith.add(mocks.jwtTokenStore.getJwt("alice"))
+            if (signedWith.size == 1) {
+                mocks.jwtTokenStore.putJwt("alice", "fresh-token")
+                ExecutionResponse(ExecutionResult.FAIL_UNAUTHORIZED)
+            } else {
+                ExecutionResponse(ExecutionResult.SUCCESS)
+            }
+        }
+        val asks = CopyOnWriteArrayList<String>()
+        mocks.jwtTokenStore.addUserJwtInvalidatedListener { event -> asks.add(event.externalId) }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "alice"))
+        mocks.operationRepo.forceExecuteOperations()
+
+        coVerify(timeout = 2_000, exactly = 2) { mocks.executor.execute(any()) }
+        delay(100)
+        signedWith shouldBe listOf("stale-token", "fresh-token")
+        mocks.jwtTokenStore.getJwt("alice") shouldBe "fresh-token"
+        asks shouldBe emptyList()
+    }
+
+    test("an op held for a missing JWT asks the app for one, once") {
+        val mocks = Mocks()
+        mocks.identityVerificationService = CoreInternalMocks.identityVerificationService(
+            newCodePathsRun = true,
+            ivBehaviorActive = true,
+        )
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+
+        val asks = CopyOnWriteArrayList<String>()
+        mocks.jwtTokenStore.addUserJwtInvalidatedListener { event -> asks.add(event.externalId) }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        delay(200)
+        mocks.operationRepo.forceExecuteOperations()
+        delay(200)
+
+        asks shouldBe listOf("bob")
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
     }
 
     test("FAIL_NORETRY wakes enqueueAndAwaitResult with HTTP status and body") {

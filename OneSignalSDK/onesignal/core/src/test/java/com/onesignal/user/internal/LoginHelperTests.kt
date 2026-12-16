@@ -735,4 +735,35 @@ class LoginHelperTests : FunSpec({
         jwtTokenStore.getJwt(currentExternalId) shouldBe "old-jwt"
         verify(exactly = 0) { mockOperationRepo.forceExecuteOperations() }
     }
+
+    test("tokenless login as another user lets the app be asked for that user's token again") {
+        val mockIdentityModelStore =
+            MockHelper.identityModelStore { model ->
+                model.externalId = currentExternalId
+                model.onesignalId = currentOneSignalId
+            }
+        val mockConfigModel = mockk<ConfigModel>()
+        every { mockConfigModel.appId } returns appId
+        every { mockConfigModel.useIdentityVerification } returns JwtRequirement.REQUIRED
+        val jwtTokenStore = JwtTokenStore(MockPreferencesService())
+        jwtTokenStore.askForToken(currentExternalId)
+        jwtTokenStore.askForToken(newExternalId)
+
+        val loginHelper =
+            LoginHelper(
+                identityModelStore = mockIdentityModelStore,
+                userSwitcher = mockk(relaxed = true),
+                operationRepo = mockk(relaxed = true),
+                configModel = mockConfigModel,
+                jwtTokenStore = jwtTokenStore,
+                lock = Any(),
+                subscriptionModelStore = mockk(relaxed = true),
+            )
+
+        loginHelper.switchUser(currentExternalId)
+        jwtTokenStore.pendingTokenAsks() shouldBe listOf(currentExternalId, newExternalId)
+
+        loginHelper.switchUser(newExternalId)
+        jwtTokenStore.pendingTokenAsks() shouldBe listOf(currentExternalId)
+    }
 })
