@@ -72,8 +72,9 @@ class NotificationImageDownloaderTest {
         assertEquals(0, blankRows(fullJpeg!!))
         assertNull(download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size / 10, abort = false))
 
-        post(1, "Before", "Partial image keeps the blank rows", BitmapFactory.decodeByteArray(png, 0, shortBody))
-        post(2, "After", "Incomplete image is dropped", null)
+        val message = "Weekend sale"
+        post(1, "Before", message, BitmapFactory.decodeByteArray(png, 0, shortBody))
+        post(2, "After", message, null)
     }
 
     private fun download(
