@@ -20,6 +20,7 @@ import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.core.internal.time.ITime
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.jwt.JwtTokenStore
 import com.onesignal.user.internal.operations.LoginUserOperation
@@ -38,6 +39,7 @@ import kotlin.math.min
 import kotlin.random.Random
 import kotlin.reflect.KClass
 
+@Suppress("LongParameterList")
 internal class OperationRepo(
     executors: List<IOperationExecutor>,
     private val _operationModelStore: OperationModelStore,
@@ -46,6 +48,7 @@ internal class OperationRepo(
     private val _newRecordState: NewRecordsState,
     private val _jwtTokenStore: JwtTokenStore,
     private val _identityVerificationService: IdentityVerificationService,
+    private val identityModelStore: IdentityModelStore,
 ) : IOperationRepo, IStartableService, IBackgroundService {
 
     internal class OperationQueueItem(
@@ -936,7 +939,16 @@ internal class OperationRepo(
                 index = 0,
             )
         }
+        pruneJwtsWithoutWork()
         initialized.complete(Unit)
+    }
+
+    // Only the current user and users with queued work can still sign a request. Runs before the
+    // queue starts, so an op taken off it to execute can't be missed.
+    private fun pruneJwtsWithoutWork() {
+        val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
+        identityModelStore.model.externalId?.let { keep.add(it) }
+        _jwtTokenStore.pruneToExternalIds(keep)
     }
 
     companion object {

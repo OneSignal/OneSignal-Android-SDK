@@ -38,6 +38,7 @@ class JwtTokenStore(
     // externalId -> number of the ask still unanswered for it.
     private val askedForToken = LinkedHashMap<String, Long>()
     private var lastAskNumber = 0L
+    private val storedThisSession = HashSet<String>()
 
     // Tests swap this to choose when deliveries run.
     internal var launchDelivery: (suspend () -> Unit) -> Unit = { OneSignalDispatchers.launchOnDefault(it) }
@@ -85,6 +86,7 @@ class JwtTokenStore(
             ensureLoaded()
             changed = tokens[externalId] != jwt
             tokens[externalId] = jwt
+            storedThisSession.add(externalId)
             askedForToken.remove(externalId)
             if (changed) {
                 persist()
@@ -186,12 +188,16 @@ class JwtTokenStore(
             }
     }
 
-    /** Drops JWTs whose externalId isn't in [activeIds]. Call on cold start to bound growth. */
+    /**
+     * Drops JWTs whose externalId isn't in [activeIds]. Call on cold start to bound growth.
+     * Keeps tokens stored this session: one supplied while startup is still running belongs to a
+     * user [activeIds] may not include yet.
+     */
     fun pruneToExternalIds(activeIds: Set<String>) {
         val removed: Set<String>
         synchronized(tokens) {
             ensureLoaded()
-            val toRemove = tokens.keys - activeIds
+            val toRemove = tokens.keys - activeIds - storedThisSession
             removed = toRemove.toSet()
             if (removed.isNotEmpty()) {
                 tokens.keys.removeAll(removed)

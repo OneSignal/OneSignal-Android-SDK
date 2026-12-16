@@ -85,7 +85,11 @@ private class Mocks(
             mockExecutor
         }
 
-    val jwtTokenStore: JwtTokenStore = JwtTokenStore(MockPreferencesService())
+    // Exposed so a test can store tokens as a previous session; the store reads it on first use.
+    val jwtPrefs = MockPreferencesService()
+    val jwtTokenStore: JwtTokenStore = JwtTokenStore(jwtPrefs)
+
+    val identityModelStore = MockHelper.identityModelStore()
 
     var identityVerificationService = CoreInternalMocks.identityVerificationService()
 
@@ -102,6 +106,7 @@ private class Mocks(
                 getNewRecordState(configModelStore),
                 jwtTokenStore,
                 identityVerificationService,
+                identityModelStore,
             ),
             recordPrivateCalls = true,
         ).also {
@@ -132,6 +137,7 @@ class OperationRepoTests : FunSpec({
                     getNewRecordState(mocks.configModelStore),
                     JwtTokenStore(MockPreferencesService()),
                     CoreInternalMocks.identityVerificationService(),
+                    MockHelper.identityModelStore(),
                 ),
             )
 
@@ -1163,6 +1169,24 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.queue[1].operation shouldBe op2
     }
 
+    test("loadSavedOperations keeps JWTs for the current user and users with saved work, and drops the rest") {
+        val mocks = Mocks()
+        JwtTokenStore(mocks.jwtPrefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        mocks.identityModelStore.model.externalId = "bob"
+        mocks.operationModelStore.add(mockOperation(externalId = "alice"))
+
+        mocks.operationRepo.loadSavedOperations()
+
+        mocks.jwtTokenStore.getJwt("alice") shouldBe "token-a"
+        mocks.jwtTokenStore.getJwt("bob") shouldBe "token-b"
+        mocks.jwtTokenStore.getJwt("chris") shouldBe null
+        mocks.jwtTokenStore.pendingTokenAsks() shouldBe emptyList()
+    }
+
     test("a retrying operation does not block operations on other records") {
         // Given
         val mocks = Mocks()
@@ -2111,6 +2135,7 @@ class OperationRepoTests : FunSpec({
                 getNewRecordState(configModelStore),
                 JwtTokenStore(MockPreferencesService()),
                 CoreInternalMocks.identityVerificationService(),
+                MockHelper.identityModelStore(),
             )
         operationRepo.bindHoldBackgroundHttp { true }
         operationRepo.bindIsInForeground { false }

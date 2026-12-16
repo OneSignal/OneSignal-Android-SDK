@@ -126,16 +126,31 @@ class JwtTokenStoreTests : FunSpec({
     }
 
     test("pruneToExternalIds removes tokens whose externalId is not in the active set") {
-        val store = JwtTokenStore(MockPreferencesService())
-        store.putJwt("alice", "token-a")
-        store.putJwt("bob", "token-b")
-        store.putJwt("chris", "token-c")
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        val store = JwtTokenStore(prefs)
 
         store.pruneToExternalIds(setOf("alice", "chris"))
 
         store.getJwt("alice") shouldBe "token-a"
         store.getJwt("bob") shouldBe null
         store.getJwt("chris") shouldBe "token-c"
+    }
+
+    test("pruneToExternalIds keeps a token stored this session") {
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).putJwt("alice", "token-a")
+        val store = JwtTokenStore(prefs)
+        store.putJwt("bob", "token-b")
+
+        store.pruneToExternalIds(emptySet())
+
+        store.getJwt("alice") shouldBe null
+        store.getJwt("bob") shouldBe "token-b"
     }
 
     test("subscribers are notified when a new JWT is put") {
@@ -299,10 +314,13 @@ class JwtTokenStoreTests : FunSpec({
     }
 
     test("pruneToExternalIds fires for each removed externalId") {
-        val store = JwtTokenStore(MockPreferencesService())
-        store.putJwt("alice", "token-a")
-        store.putJwt("bob", "token-b")
-        store.putJwt("chris", "token-c")
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        val store = JwtTokenStore(prefs)
         val calls = mutableListOf<String>()
         store.addInternalUpdateListener(
             object : IJwtUpdateListener {
