@@ -212,6 +212,11 @@ internal class LoginUserOperationExecutor(
                 else -> throw Exception("Unrecognized operation: $operation")
             }
         }
+        if (isIdentifiedButNotCurrent(createUserOperation)) {
+            // The device's push subscription has moved to whoever logged in since. A held login
+            // that sends it would transfer it away from them on the backend.
+            subscriptions = subscriptions.filterNot { (key, sub) -> isDevicePushSubscription(key, sub) }
+        }
         subscriptions =
             LoginProfileApplier.addSubscriptions(createUserOperation, subscriptions) { type, token, grouped ->
                 profileSubscription(type, token, profileEnabled(type, createUserOperation), grouped)
@@ -367,6 +372,19 @@ internal class LoginUserOperationExecutor(
             return response
         }
     }
+
+    // Anonymous creates keep push: the server only attaches it to that new user.
+    private fun isIdentifiedButNotCurrent(createUserOperation: LoginUserOperation): Boolean =
+        createUserOperation.externalId != null &&
+            _identityModelStore.model.onesignalId != createUserOperation.onesignalId
+
+    // A transfer carries no type, so the push subscription is also matched by its ID.
+    private fun isDevicePushSubscription(
+        key: String,
+        subscription: SubscriptionObject,
+    ): Boolean =
+        key == _configModelStore.model.pushSubscriptionId ||
+            subscription.type == SubscriptionObjectType.fromDeviceType(_deviceService.deviceType)
 
     private fun createSubscriptionsFromOperation(
         operation: TransferSubscriptionOperation,

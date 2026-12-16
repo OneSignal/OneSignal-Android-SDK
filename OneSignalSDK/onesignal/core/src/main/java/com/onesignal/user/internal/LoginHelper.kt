@@ -38,7 +38,7 @@ internal class LoginHelper(
         val onesignalId: String,
     )
 
-    // Like iOS, a login with no usable token lets the app be asked for that user's token again.
+    // A login that switches users always queues work, so with no token the app can be asked again.
     private fun storeLoginJwt(
         externalId: String,
         jwt: String?,
@@ -62,9 +62,12 @@ internal class LoginHelper(
             if (currentExternalId == externalId) {
                 // Same-user refresh path (e.g. login(sameId, freshJwt) after a 401). Store the
                 // fresh token and wake the queue so any ops deferred by `hasValidJwtIfRequired`
-                // dispatch immediately — symmetric with `updateUserJwt`.
-                storeLoginJwt(externalId, jwt)
-                if (jwt != null) operationRepo.forceExecuteOperations()
+                // dispatch immediately — symmetric with `updateUserJwt`. Without a token the ask
+                // stays: this login may queue nothing, so nothing would ask again.
+                if (jwt != null) {
+                    jwtTokenStore.putJwt(externalId, jwt)
+                    operationRepo.forceExecuteOperations()
+                }
                 val retryOrUpsert = IDManager.isLocalId(currentOneSignalId) || profile?.hasFields == true
                 val context =
                     if (retryOrUpsert) {

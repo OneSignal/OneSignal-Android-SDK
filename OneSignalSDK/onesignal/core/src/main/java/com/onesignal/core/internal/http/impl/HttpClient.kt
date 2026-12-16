@@ -217,7 +217,8 @@ internal class HttpClient(
                         } catch (e: IllegalArgumentException) {
                             // The JWT has a character Android rejects in a header, so every retry
                             // would fail the same way. A 401 invalidates it and asks the app for a new one.
-                            Logging.warn("HttpClient: $method JWT can't be sent in a header, treating it as rejected", e)
+                            // Not logging e: its message holds the whole header value, token included.
+                            Logging.warn("HttpClient: $method JWT can't be sent in a header, treating it as rejected")
                             retVal = HttpResponse(HttpURLConnection.HTTP_UNAUTHORIZED, null, e)
                             return@launchOnIO
                         }

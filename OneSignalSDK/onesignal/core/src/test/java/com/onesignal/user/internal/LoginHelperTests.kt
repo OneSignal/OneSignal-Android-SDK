@@ -736,7 +736,7 @@ class LoginHelperTests : FunSpec({
         verify(exactly = 0) { mockOperationRepo.forceExecuteOperations() }
     }
 
-    test("tokenless login lets the app be asked for that user's token again") {
+    test("tokenless login as another user lets the app be asked for that user's token again") {
         val mockIdentityModelStore =
             MockHelper.identityModelStore { model ->
                 model.externalId = currentExternalId
@@ -761,9 +761,9 @@ class LoginHelperTests : FunSpec({
             )
 
         loginHelper.switchUser(currentExternalId)
-        jwtTokenStore.pendingTokenAsks() shouldBe listOf(newExternalId)
+        jwtTokenStore.pendingTokenAsks() shouldBe listOf(currentExternalId, newExternalId)
 
         loginHelper.switchUser(newExternalId)
-        jwtTokenStore.pendingTokenAsks() shouldBe emptyList()
+        jwtTokenStore.pendingTokenAsks() shouldBe listOf(currentExternalId)
     }
 })
