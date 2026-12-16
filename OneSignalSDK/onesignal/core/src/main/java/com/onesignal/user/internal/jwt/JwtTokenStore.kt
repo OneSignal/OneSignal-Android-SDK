@@ -30,8 +30,17 @@ class JwtTokenStore(
     private val tokens: MutableMap<String, String> = mutableMapOf()
     private var isLoaded: Boolean = false
     private val internalUpdateListeners = EventProducer<IJwtUpdateListener>()
-    private val publicInvalidatedListeners = EventProducer<IUserJwtInvalidatedListener>()
-    private val askedForToken = LinkedHashSet<String>()
+
+    // Guarded by `tokens`, like the asks, so a listener added while an ask is being delivered is
+    // told about it exactly once: by that delivery or by its own replay, never both.
+    private val publicInvalidatedListeners = mutableListOf<IUserJwtInvalidatedListener>()
+
+    // externalId -> number of the ask still unanswered for it.
+    private val askedForToken = LinkedHashMap<String, Long>()
+    private var lastAskNumber = 0L
+
+    // Tests swap this to choose when deliveries run.
+    internal var launchDelivery: (suspend () -> Unit) -> Unit = { OneSignalDispatchers.launchOnDefault(it) }
 
     /** Subscribes an SDK-internal listener notified when a stored JWT changes. */
     fun addInternalUpdateListener(listener: IJwtUpdateListener) = internalUpdateListeners.subscribe(listener)
@@ -41,21 +50,21 @@ class JwtTokenStore(
 
     /** Subscribes a developer-facing listener and replays every ask still unanswered to it. */
     fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
-        publicInvalidatedListeners.subscribe(listener)
-        val pending = pendingTokenAsks()
-        if (pending.isEmpty()) return
-        OneSignalDispatchers.launchOnDefault {
-            // Skip any ask answered between subscribing and this replay.
-            val stillPending = pendingTokenAsks().toSet()
-            for (externalId in pending) {
-                if (externalId in stillPending) notifyListener(listener, externalId)
+        val pending =
+            synchronized(tokens) {
+                publicInvalidatedListeners.add(listener)
+                askedForToken.toMap()
             }
+        if (pending.isEmpty()) return
+        launchDelivery {
+            for ((externalId, askNumber) in pending) deliverAsk(listener, externalId, askNumber)
         }
     }
 
     /** Unsubscribes a previously added developer-facing [IUserJwtInvalidatedListener]. */
-    fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) =
-        publicInvalidatedListeners.unsubscribe(listener)
+    fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
+        synchronized(tokens) { publicInvalidatedListeners.remove(listener) }
+    }
 
     /** Returns the JWT stored for [externalId], or `null` if none is held. */
     fun getJwt(externalId: String): String? {
@@ -128,13 +137,33 @@ class JwtTokenStore(
      * asked and no token has been stored since.
      */
     internal fun askForToken(externalId: String) {
-        val firstAsk = synchronized(tokens) { askedForToken.add(externalId) }
-        if (!firstAsk) return
+        val askNumber: Long
+        val listeners: List<IUserJwtInvalidatedListener>
+        synchronized(tokens) {
+            if (externalId in askedForToken) return
+            askNumber = ++lastAskNumber
+            askedForToken[externalId] = askNumber
+            listeners = publicInvalidatedListeners.toList()
+        }
+        if (listeners.isEmpty()) return
         // On a background thread so the SDK's internal thread (op-repo / HYDRATE paths) doesn't
         // run app code synchronously.
-        OneSignalDispatchers.launchOnDefault {
-            publicInvalidatedListeners.fire { notifyListener(it, externalId) }
+        launchDelivery {
+            for (listener in listeners) deliverAsk(listener, externalId, askNumber)
         }
+    }
+
+    /** Skips an ask answered or replaced since it was made, and a listener removed since. */
+    private fun deliverAsk(
+        listener: IUserJwtInvalidatedListener,
+        externalId: String,
+        askNumber: Long,
+    ) {
+        val stillWanted =
+            synchronized(tokens) {
+                askedForToken[externalId] == askNumber && listener in publicInvalidatedListeners
+            }
+        if (stillWanted) notifyListener(listener, externalId)
     }
 
     /** Lets [externalId] be asked again even though no token was stored. */
@@ -143,7 +172,7 @@ class JwtTokenStore(
     }
 
     /** External IDs asked for a token that have not had one stored since. */
-    internal fun pendingTokenAsks(): List<String> = synchronized(tokens) { askedForToken.toList() }
+    internal fun pendingTokenAsks(): List<String> = synchronized(tokens) { askedForToken.keys.toList() }
 
     // A throwing listener must not break the others or reach the operation queue, which would
     // drop the failing op.
