@@ -213,7 +213,6 @@ internal class SessionService(
                 val keptId = session.onesignalId
                 // A kept local ID has no backend ID to compare with, so the session stays kept.
                 if (keptId == null || IDManager.isLocalId(keptId) || keptId == backendId) return@runOnSerialIO
-                if (!session.isValid || !session.usesSessionsApi || session.isSplitPending) return@runOnSerialIO
                 handleSplit(nowMs, elapsedMs)
             }
         }
@@ -499,7 +498,9 @@ internal class SessionService(
         nowMs: Long,
         elapsedMs: Long,
     ) {
-        val session = this.session ?: return
+        // Rechecked under the lock: callers check on the serial IO lane, and endSession can end the
+        // session from the background thread before this runs.
+        val session = this.session?.takeIf { it.isValid && it.usesSessionsApi && !it.isSplitPending } ?: return
         val counting = isFocused && !pausedForConsent
         confirmReleasedCreate(session)
         val end =
