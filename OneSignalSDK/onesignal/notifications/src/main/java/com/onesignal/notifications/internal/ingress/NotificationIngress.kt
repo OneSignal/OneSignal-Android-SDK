@@ -80,8 +80,8 @@ internal object NotificationIngress {
     /**
      * Boot and upgrade have no journal row, so a failed enqueue fails the handoff. A slow one does
      * not, because WorkManager is still processing it. The request is only in memory until
-     * WorkManager saves it, so a process death before then drops it. In every case the next restore
-     * caller can enqueue again.
+     * WorkManager saves it, so a process death before then drops it. After a failed or unconfirmed
+     * enqueue, the next restore caller can enqueue again.
      */
     suspend fun enqueueRestore(context: Context) {
         val operation = NotificationRestoreWorkManager.enqueueWork(context, shouldDelay = true) ?: return
