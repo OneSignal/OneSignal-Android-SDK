@@ -275,4 +275,37 @@ class CachedLocalUserRepairRequestTests : FunSpec({
         coVerify(exactly = 0) { harness.identityOperationExecutor.execute(any()) }
         harness.identityModelStore.model.onesignalId shouldBe "backend-onesignal-id"
     }
+
+    test("a login repeated before the saved operations load creates the user with its push subscription") {
+        // Given: the saved identity is {B local, external id X} and no operation was saved. The app
+        // calls login(X) right after init, and that login is queued before the load.
+        val pushId = "local-push"
+        val snapshot =
+            CachedLocalUser(
+                APP_ID,
+                IDENTIFIED_ID,
+                EXTERNAL_ID,
+                CachedLocalUser.PushSubscription(pushId, SubscriptionType.PUSH, "push-token", true, SubscriptionStatus.SUBSCRIBED),
+                hasLegacySyncValues = false,
+            )
+        val harness = RequestHarness(savedOperations = emptyList(), cachedUser = snapshot, pushSubscriptionId = pushId)
+        harness.operationRepo.enqueue(LoginUserOperation(APP_ID, IDENTIFIED_ID, EXTERNAL_ID))
+        withTimeout(5_000) {
+            while (synchronized(harness.operationRepo.queue) { harness.operationRepo.queue.isEmpty() }) delay(5)
+        }
+
+        // When
+        harness.startAndAwaitFirstRequest()
+
+        // Then: one Create User, with the device's push subscription in it
+        harness.requests.size shouldBe 1
+        val request = harness.requests.single()
+        request.identities shouldBe mapOf(IdentityConstants.EXTERNAL_ID to EXTERNAL_ID)
+        request.subscriptions.map { it.token } shouldBe listOf("push-token")
+
+        // and the install ends up with a server id for its subscription. Without one it can never
+        // receive a push, because nothing queued later can create it.
+        harness.configModelStore.model.pushSubscriptionId shouldBe "backend-push-id"
+        harness.subscriptionModelStore.get("backend-push-id")!!.address shouldBe "push-token"
+    }
 })

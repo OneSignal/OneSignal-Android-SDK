@@ -11,7 +11,7 @@ import com.onesignal.user.internal.operations.LoginUserOperation
 import java.util.UUID
 
 /**
- * The repair for a cached user that nothing queued can create, layered onto [OperationRepo].
+ * The repair for a cached user whose create operations were lost, layered onto [OperationRepo].
  *
  * A new user starts with a local onesignalId, plus a login-user and a create-subscription
  * operation that create it on the server. The identity reaches disk a few hundred milliseconds
@@ -29,11 +29,14 @@ import java.util.UUID
 /**
  * Makes sure something queued can create [user]. It does one of three things.
  *
- * - When the user is already creatable, nothing.
+ * - When the user is already creatable, it adds the create-subscription for the push subscription
+ *   if that one is missing. An app that calls login with the same external id right after init can
+ *   queue that login before the saved operations load, and the login comes without one. Alone it
+ *   would create the user without the push subscription, and nothing adds it later.
  * - When a login for the user was saved while it waited on a local id that nothing queued can
  *   create, it clears that dependency. Changing the operation saves it.
- * - When no login for the user is queued, it adds one, with a create-subscription built from the
- *   snapshot unless one is already queued for that user and subscription.
+ * - When no login for the user is queued, it adds one, with the create-subscription if that one is
+ *   missing too.
  *
  * [enqueuedThisProcess] holds the operations that were queued before the saved ones loaded. They
  * are never changed, because the user one of them waits on may not have reached the queue yet.
@@ -52,15 +55,21 @@ internal fun OperationRepo.repairCachedLocalUser(
 ): Boolean {
     val queued = queue.map { it.operation }
     val ownLogins = queued.filterIsInstance<LoginUserOperation>().filter { it.userIdOrNull() == user.onesignalId }
+    val createPush = user.missingCreateSubscription(queued)
     val reasonToSkip = user.reasonNotToAddCreateOperations(identityVerification)
     return when {
-        isCreatable(user.onesignalId, queued) -> false
+        isCreatable(user.onesignalId, queued) ->
+            createPush != null && reasonToSkip == null &&
+                addAfterSavedOperations(user, listOf(createPush), enqueuedThisProcess, store, bucket)
         ownLogins.isNotEmpty() -> releaseSavedLogins(user, ownLogins, enqueuedThisProcess)
         reasonToSkip != null -> {
             Logging.debug("OperationRepo: nothing queued can create the cached user ${user.onesignalId}. Left as is because $reasonToSkip.")
             false
         }
-        else -> addCreateOperations(user, queued, enqueuedThisProcess, store, bucket)
+        else -> {
+            val login = LoginUserOperation(user.appId, user.onesignalId, user.externalId)
+            addAfterSavedOperations(user, listOfNotNull(login, createPush), enqueuedThisProcess, store, bucket)
+        }
     }
 }
 
@@ -125,47 +134,48 @@ private fun CachedLocalUser.reasonNotToAddCreateOperations(identityVerification:
         // no create operation by design, because that user cannot authenticate.
         identityVerification == JwtRequirement.REQUIRED -> "Identity Verification is required and the user is anonymous"
         // The v4 migration puts an anonymous user on the v4 player id and logs it in from that
-        // subscription. A plain login would create a new user in its place, and the saved state
-        // cannot tell a migration that was cut short from a later logout.
+        // subscription. A plain login would create a new user in its place. A logout that was cut
+        // short can leave the same state, and after another launch the two cannot be told apart.
         hasLegacySyncValues && push != null && !IDManager.isLocalId(push.id) -> "it may be a v4 migration that was cut short"
         else -> null
     }
 }
 
 /**
- * Adds the login, and the create-subscription when the snapshot has a push subscription that no
- * queued create-subscription covers. An anonymous login that ends up alone in its request is
- * dropped by its executor, and the next launch tries again.
- *
- * They go right after the saved operations, in the queue and at the same place in the store so the
- * order survives a restart. The queue runs the first operation that can start. If the app switched
- * users before the load, that user is already queued. It is created last this way, so it ends up
- * with the device's push subscription whatever this login sends.
+ * The create-subscription for the user's push subscription, built from the snapshot. Null when one
+ * is already queued, and when the snapshot has no push subscription.
  */
-private fun OperationRepo.addCreateOperations(
+private fun CachedLocalUser.missingCreateSubscription(queued: List<Operation>): CreateSubscriptionOperation? {
+    val push = pushSubscription
+    if (push == null || queued.any { it.createsSubscription(onesignalId, push.id) }) return null
+    return CreateSubscriptionOperation(
+        appId,
+        onesignalId,
+        externalId,
+        push.id,
+        push.type,
+        push.enabled,
+        push.address,
+        push.status,
+    )
+}
+
+/**
+ * Adds the operations right after the saved ones, in the queue and at the same place in the store
+ * so the order survives a restart. An anonymous login that ends up alone in its request is dropped
+ * by its executor, and the next launch tries again.
+ *
+ * The queue runs the first operation that can start. If the app switched users before the load,
+ * that user is already queued. It is created last this way, so it ends up with the device's push
+ * subscription whatever this login sends.
+ */
+private fun OperationRepo.addAfterSavedOperations(
     user: CachedLocalUser,
-    queued: List<Operation>,
+    added: List<Operation>,
     enqueuedThisProcess: Set<Operation>,
     store: OperationModelStore,
     bucket: Int,
 ): Boolean {
-    val added = mutableListOf<Operation>(LoginUserOperation(user.appId, user.onesignalId, user.externalId))
-    val push = user.pushSubscription
-    if (push != null && queued.none { it.createsSubscription(user.onesignalId, push.id) }) {
-        added.add(
-            CreateSubscriptionOperation(
-                user.appId,
-                user.onesignalId,
-                user.externalId,
-                push.id,
-                push.type,
-                push.enabled,
-                push.address,
-                push.status,
-            ),
-        )
-    }
-
     val stored = store.list()
     val storeIndex = stored.indexOfFirst { it in enqueuedThisProcess }.let { if (it < 0) stored.size else it }
     val queueIndex = queue.indexOfFirst { it.operation in enqueuedThisProcess }.let { if (it < 0) queue.size else it }
@@ -175,8 +185,8 @@ private fun OperationRepo.addCreateOperations(
         queue.add(queueIndex + offset, OperationRepo.OperationQueueItem(operation, bucket = bucket))
     }
     Logging.warn(
-        "OperationRepo: nothing queued could create the cached user ${user.onesignalId}. " +
-            "Added ${added.joinToString(" and ") { it.name }} for it.",
+        "OperationRepo: the cached user ${user.onesignalId} had lost operations that create it. " +
+            "Added ${added.joinToString(" and ") { it.name }}.",
     )
     return true
 }

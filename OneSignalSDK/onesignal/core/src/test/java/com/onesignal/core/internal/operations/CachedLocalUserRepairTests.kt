@@ -396,6 +396,68 @@ class CachedLocalUserRepairTests : FunSpec({
         harness.batches.flatten().filter { it.contains(ANONYMOUS_ID) } shouldBe emptyList()
     }
 
+    // A login with no push subscription to go with it. The app can call login with the same external
+    // id right after init, before the saved operations load. LoginHelper queues a plain retry for
+    // the current user, without a create-subscription, because that one was queued when the user was
+    // made. If the saved queue lost it, the server creates the user without the device's push
+    // subscription, and nothing adds it later.
+
+    test("a login the app repeats before the saved operations load gets the create-subscription that was lost") {
+        // Given: {B local, external id X} is on disk and its create operations are not. This launch
+        // calls login(X) right after init, and that login reaches the queue before the load.
+        val prefs = savedOperations()
+        val harness = Harness(prefs, cachedUser(IDENTIFIED_ID, EXTERNAL_ID))
+        harness.enqueueBeforeLoad(login(IDENTIFIED_ID, EXTERNAL_ID))
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then: the create-subscription is there, in the queue and on disk, and the app's login is
+        // neither changed nor repeated
+        val expected = listOf("create-subscription $IDENTIFIED_ID $PUSH_ID", "login-user $IDENTIFIED_ID")
+        harness.queued() shouldBe expected
+        harness.stored() shouldBe expected
+        harness.persisted() shouldBe expected
+
+        // and it belongs to the same user, with the values captured at init
+        val create = harness.queuedOperations().filterIsInstance<CreateSubscriptionOperation>().single()
+        create.externalId shouldBe EXTERNAL_ID
+        create.enabled shouldBe true
+        create.address shouldBe "push-token"
+        create.status shouldBe SubscriptionStatus.SUBSCRIBED
+    }
+
+    test("a saved login that has no create-subscription gets one") {
+        // Given: an SDK without this repair went through the case above while the device was
+        // offline, so the app's login was saved alone
+        val prefs = savedOperations(login(IDENTIFIED_ID, EXTERNAL_ID))
+        val harness = Harness(prefs, cachedUser(IDENTIFIED_ID, EXTERNAL_ID))
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then
+        val expected = listOf("login-user $IDENTIFIED_ID", "create-subscription $IDENTIFIED_ID $PUSH_ID")
+        harness.queued() shouldBe expected
+        harness.persisted() shouldBe expected
+    }
+
+    test("a v4 migration login gets no create-subscription, because it logs in from the subscription") {
+        // Given: an upgrade from v4 with sync values, saved and not sent yet. The migration queues
+        // nothing else, since the server already has the subscription and its user.
+        val prefs = savedOperations(LoginUserFromSubscriptionOperation(APP_ID, ANONYMOUS_ID, null, "legacy-player-id"))
+        val savedBefore = prefs.operationsJson()
+        val snapshot = cachedUser(ANONYMOUS_ID, pushSubscription = pushSnapshot(id = "legacy-player-id"), hasLegacySyncValues = true)
+        val harness = Harness(prefs, snapshot)
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then
+        harness.queued() shouldBe listOf("login-user-from-subscription $ANONYMOUS_ID legacy-player-id")
+        prefs.operationsJson() shouldBe savedBefore
+    }
+
     // Installs that are fine must see no change at all.
 
     test("a cached user whose create operations were saved is left alone") {
@@ -712,6 +774,21 @@ class CachedLocalUserRepairTests : FunSpec({
         prefs.operationsJson() shouldBe savedBefore
     }
 
+    test("an anonymous login gets no create-subscription when Identity Verification is required") {
+        // Given: a new user made while the requirement was already cached, which happens when the
+        // app id changes. enqueue drops its create-subscription and keeps its login-user.
+        val prefs = savedOperations(login(ANONYMOUS_ID))
+        val savedBefore = prefs.operationsJson()
+        val harness = Harness(prefs, cachedUser(ANONYMOUS_ID), identityVerification = JwtRequirement.REQUIRED)
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then
+        harness.queued() shouldBe listOf("login-user $ANONYMOUS_ID")
+        prefs.operationsJson() shouldBe savedBefore
+    }
+
     test("an identified cached user is repaired when Identity Verification is required") {
         // Given
         val harness = Harness(savedOperations(), cachedUser(IDENTIFIED_ID, EXTERNAL_ID), identityVerification = JwtRequirement.REQUIRED)
@@ -764,8 +841,9 @@ class CachedLocalUserRepairTests : FunSpec({
     }
 
     // The v4 upgrade. Its migration creates an anonymous user on the v4 player id and logs it in
-    // from that subscription. A plain login-user would replace that user with a new one, and the
-    // saved state cannot tell a cut-short migration from a later logout, so this one is skipped.
+    // from that subscription. A plain login-user would replace that user with a new one. A logout
+    // that was cut short can leave the same state, and after another launch the two cannot be told
+    // apart, so this one is skipped.
 
     test("an anonymous cached user on a server-side push subscription is left alone when v4 sync values exist") {
         // Given
