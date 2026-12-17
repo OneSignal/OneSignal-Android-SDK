@@ -163,16 +163,6 @@ internal class OperationRepo(
     private var cachedLocalUser: CachedLocalUser? = null
     private val cachedLocalUserRepairRan = AtomicBoolean(false)
 
-    // The one switch for the cached user repair in loadSavedOperations. A constant for now. To put
-    // the repair behind a remote flag, bind the flag here before start(), because the switch is
-    // read once, while the saved operations load.
-    @Volatile
-    private var cachedLocalUserRepairEnabled: () -> Boolean = { CACHED_LOCAL_USER_REPAIR_ENABLED }
-
-    internal fun bindCachedLocalUserRepairEnabled(enabled: () -> Boolean) {
-        this.cachedLocalUserRepairEnabled = enabled
-    }
-
     override fun setCachedLocalUser(user: CachedLocalUser) {
         cachedLocalUser = user
     }
@@ -407,7 +397,7 @@ internal class OperationRepo(
                     // Attach waiters, or wake them if execute already finished (post-create delay).
                     if (existingInQueue != null) {
                         val existingOp = existing.operation as LoginUserOperation
-                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. the cached user repair in loadSavedOperations added it with null).
+                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. the app repeated a login before the saved one was loaded).
                         // Skip local ids: merging one would flip canStartExecute to false and strand the op,
                         // since a local id that never hit the backend will never receive an idTranslation.
                         val incomingExistingId = op.existingOnesignalId
@@ -987,16 +977,15 @@ internal class OperationRepo(
 
         val repaired =
             try {
-                cachedLocalUserRepairEnabled() &&
-                    synchronized(queue) {
-                        repairCachedLocalUser(
-                            user,
-                            enqueuedThisProcess,
-                            _operationModelStore,
-                            _configModelStore.model.useIdentityVerification,
-                            enqueueIntoBucket,
-                        )
-                    }
+                synchronized(queue) {
+                    repairCachedLocalUser(
+                        user,
+                        enqueuedThisProcess,
+                        _operationModelStore,
+                        _configModelStore.model.useIdentityVerification,
+                        enqueueIntoBucket,
+                    )
+                }
             } catch (e: Exception) {
                 Logging.error("OperationRepo: could not repair the cached user ${user.onesignalId}", e)
                 false
@@ -1019,9 +1008,6 @@ internal class OperationRepo(
 
     companion object {
         private const val MIN_JITTER = 0.5
-
-        // On. See cachedLocalUserRepairEnabled.
-        private const val CACHED_LOCAL_USER_REPAIR_ENABLED = true
 
         // Keeps the shift from overflowing; the backoff is capped long before this.
         private const val MAX_BACKOFF_DOUBLINGS = 20

@@ -185,8 +185,8 @@ class OperationRepoTests : FunSpec({
 
     test("enqueue dedupes LoginUserOperation for same onesignalId and merges existingOnesignalId") {
         // First seen as a race with the RecoverFromDroppedLoginBug service, which SDK-5776
-        // replaced with the cached user repair in loadSavedOperations. A recovery login op
-        // (existingOnesignalId=null) is already queued; an incoming enqueueLogin
+        // removed. It still happens when the app repeats a login before the saved one is
+        // loaded. A login op (existingOnesignalId=null) is already queued; the incoming
         // op for the same user carries the anon UUID needed for conversion.
         // Dedup must merge the incoming existingOnesignalId into the queued op
         // and transfer the waiter so the caller receives the real result.
@@ -279,13 +279,13 @@ class OperationRepoTests : FunSpec({
 
     test("enqueue dedupe does not merge a local existingOnesignalId onto the queued op") {
         // Regression: when upgrading from 5.0.0-5.1.7, an anon user's backend-create
-        // may have been dropped, so its onesignalId is still "local-". If a recovery login
-        // is queued first (existingOnesignalId=null, canStartExecute=true), we must NOT
+        // may have been dropped, so its onesignalId is still "local-". If a login with no
+        // existingOnesignalId is queued first (canStartExecute=true), we must NOT
         // overwrite it with the incoming op's local existingOnesignalId. Doing so flips
         // canStartExecute to false and strands the op forever (the local id will never
-        // receive an idTranslation). The recovery login came from the RecoverFromDroppedLoginBug
-        // service when this was written. Since SDK-5776 the cached user repair in
-        // loadSavedOperations adds it.
+        // receive an idTranslation). That first login came from the RecoverFromDroppedLoginBug
+        // service when this was written. Since SDK-5776 it is the app repeating a login before
+        // the saved one is loaded.
         val mocks = Mocks()
         val operationRepo = mocks.operationRepo
 

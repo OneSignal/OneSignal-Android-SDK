@@ -1027,34 +1027,6 @@ class CachedLocalUserRepairTests : FunSpec({
         harness.batches.first() shouldBe listOf("login-user $otherId", "create-subscription $otherId $PUSH_ID")
     }
 
-    test("a failing enable check is contained too") {
-        // Given: the check is where a remote flag would be read
-        val harness = Harness(savedOperations(setProperty(ANONYMOUS_ID)), cachedUser(ANONYMOUS_ID))
-        harness.operationRepo.bindCachedLocalUserRepairEnabled { throw IllegalStateException("simulated flag failure") }
-
-        // When
-        harness.operationRepo.loadSavedOperations()
-
-        // Then
-        harness.queued() shouldBe listOf("set-property $ANONYMOUS_ID")
-        withTimeout(1_000) { harness.operationRepo.awaitInitialized() }
-    }
-
-    test("nothing is repaired when the enable check is off") {
-        // Given
-        val prefs = savedOperations(setProperty(ANONYMOUS_ID))
-        val savedBefore = prefs.operationsJson()
-        val harness = Harness(prefs, cachedUser(ANONYMOUS_ID))
-        harness.operationRepo.bindCachedLocalUserRepairEnabled { false }
-
-        // When
-        harness.operationRepo.loadSavedOperations()
-
-        // Then
-        harness.queued() shouldBe listOf("set-property $ANONYMOUS_ID")
-        prefs.operationsJson() shouldBe savedBefore
-    }
-
     test("a second load in the same process adds nothing") {
         // Given
         val harness = Harness(savedOperations(setProperty(ANONYMOUS_ID)), cachedUser(ANONYMOUS_ID))
