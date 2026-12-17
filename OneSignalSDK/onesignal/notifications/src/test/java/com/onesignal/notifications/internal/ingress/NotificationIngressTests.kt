@@ -216,7 +216,9 @@ class NotificationIngressTests : FunSpec({
         }
     }
 
-    test("unconfirmed restore enqueue fails the handoff and can be retried") {
+    // A slow confirmation is not a failure. The handoff must return so the receiver can finish the
+    // broadcast, and the retry flag must clear so the next restore caller enqueues again.
+    test("unconfirmed restore enqueue completes the handoff and can be retried") {
         val workManager = mockk<WorkManager>()
         val pending = SettableFuture.create<Operation.State.SUCCESS>()
         val succeeded = SettableFuture.create<Operation.State.SUCCESS>().apply { set(Operation.SUCCESS) }
@@ -233,7 +235,7 @@ class NotificationIngressTests : FunSpec({
         NotificationIngress.enqueueTimeoutMs = 50
 
         try {
-            shouldThrow<IllegalStateException> { NotificationIngress.enqueueRestore(context) }
+            NotificationIngress.enqueueRestore(context)
             NotificationIngress.enqueueRestore(context)
 
             verify(exactly = 2) { workManager.enqueueUniqueWork(any(), any(), any<OneTimeWorkRequest>()) }
