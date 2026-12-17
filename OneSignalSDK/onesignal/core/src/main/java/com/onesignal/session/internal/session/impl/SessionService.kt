@@ -841,7 +841,8 @@ private fun updateSessionOperation(
             onesignalId = onesignalId,
             subscriptionId = subscriptionId,
             activeDuration = activeDuration,
-            endTime = endTime,
+            // The end is on the wall clock, which can be set back mid-session; the duration is monotonic.
+            endTime = endTime?.coerceAtLeast(session.sessionsApiStartTime + activeDuration),
         )
     }
 
