@@ -56,7 +56,12 @@ internal class SessionQueuePolicy(
                 else -> admit(queue, incoming, flush)
             }
         // Its updates could never be sent.
-        if (!result.accept && op is CreateSessionOperation) updateState(op.localSessionId, queue) { it.isClosed = true }
+        if (!result.accept && op is CreateSessionOperation) {
+            updateState(op.localSessionId, queue) {
+                it.isClosed = true
+                it.isCreateDropped = true
+            }
+        }
         return result
     }
 
@@ -131,7 +136,10 @@ internal class SessionQueuePolicy(
         dropped: Operation,
     ): List<OperationRepo.OperationQueueItem> {
         if (dropped !is CreateSessionOperation) return emptyList()
-        updateState(dropped.localSessionId, queue) { it.isClosed = true }
+        updateState(dropped.localSessionId, queue) {
+            it.isClosed = true
+            it.isCreateDropped = true
+        }
         val orphans = queue.filter { (it.operation as? UpdateSessionOperation)?.sessionId == dropped.localSessionId }
         if (orphans.isNotEmpty()) {
             Logging.debug("SessionQueuePolicy: create for session ${dropped.localSessionId} was dropped, dropping ${orphans.size} updates")
@@ -140,7 +148,8 @@ internal class SessionQueuePolicy(
         return orphans
     }
 
-    fun hasServerSession(localSessionId: String) = stateFor(localSessionId)?.serverSessionId != null
+    /** True once the create was sent, or was dropped and must not be sent again. */
+    fun isCreateDone(localSessionId: String) = stateFor(localSessionId)?.let { it.serverSessionId != null || it.isCreateDropped } == true
 
     private fun stateFor(sessionId: String) = sessions.list().firstOrNull { it.id == sessionId || it.serverSessionId == sessionId }
 

@@ -740,7 +740,7 @@ internal class OperationRepo(
                 ExecutionResult.FAIL_RETRY -> {
                     Logging.info("Operation execution failed, retrying: $operations")
                     // Re-queue at the front with a wait on these records only. Other records keep
-                    // going, though HttpClient still holds every request during a Retry-After.
+                    // going, though HttpClient still holds every request during most Retry-Afters.
                     val now = _time.elapsedRealtimeMillis
                     val config = _configModelStore.model
                     val retryAfterMs = min(TimeUnit.SECONDS.toMillis((response.retryAfterSeconds ?: 0).toLong()), config.maxRetryAfter)
@@ -969,7 +969,7 @@ internal class OperationRepo(
     override fun hasSessionCreate(localSessionId: String): Boolean =
         initialized.isCompleted &&
             synchronized(queue) {
-                sessionQueuePolicy.hasServerSession(localSessionId) ||
+                sessionQueuePolicy.isCreateDone(localSessionId) ||
                     _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId }
             }
 

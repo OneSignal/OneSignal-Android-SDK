@@ -38,6 +38,13 @@ internal class SessionStateModel : Model() {
             setBooleanProperty(::isClosed.name, value)
         }
 
+    /** The create was rejected or dropped, so it must not be sent again. */
+    var isCreateDropped: Boolean
+        get() = getBooleanProperty(::isCreateDropped.name) { false }
+        set(value) {
+            setBooleanProperty(::isCreateDropped.name, value)
+        }
+
     fun translateIds(map: Map<String, String>) {
         if (serverSessionId == null) map[id]?.let { serverSessionId = it }
         onesignalId?.let { map[it] }?.let { onesignalId = it }

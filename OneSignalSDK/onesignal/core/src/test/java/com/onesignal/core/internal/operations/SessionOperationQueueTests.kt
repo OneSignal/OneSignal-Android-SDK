@@ -390,6 +390,26 @@ class SessionOperationQueueTests : FunSpec({
         mocks.operationRepo.hasSessionCreate("local-s1") shouldBe true
     }
 
+    test("hasSessionCreate stays true after the create is dropped, across a restart") {
+        // Given
+        val prefs = MockPreferencesService()
+        val mocks = SessionQueueMocks(prefs)
+        mocks.respond = { ExecutionResponse(ExecutionResult.FAIL_NORETRY) }
+        mocks.operationRepo.loadSavedOperations()
+        mocks.enqueueAll(create())
+
+        // When
+        mocks.operationRepo.start()
+        awaitExecuted(mocks, 1)
+        withTimeout(1_000) { while (mocks.operationModelStore.list().isNotEmpty()) delay(5) }
+
+        // Then
+        mocks.operationRepo.hasSessionCreate("local-s1") shouldBe true
+        val restarted = SessionQueueMocks(prefs)
+        restarted.operationRepo.loadSavedOperations()
+        restarted.operationRepo.hasSessionCreate("local-s1") shouldBe true
+    }
+
     test("an update waits for its create and is sent with the backend session ID") {
         val mocks = SessionQueueMocks()
         mocks.respond = { op ->
