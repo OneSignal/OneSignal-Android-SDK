@@ -1,14 +1,10 @@
 package com.onesignal.notifications.internal.display.impl
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -32,7 +28,6 @@ class NotificationImageDownloaderTest {
     fun setUp() {
         png = noisyImage(Bitmap.CompressFormat.PNG)
         jpeg = noisyImage(Bitmap.CompressFormat.JPEG)
-        grantNotifications()
     }
 
     @Test
@@ -71,10 +66,6 @@ class NotificationImageDownloaderTest {
         assertNotNull(fullJpeg)
         assertEquals(0, blankRows(fullJpeg!!))
         assertNull(download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size / 10, abort = false))
-
-        val message = "Weekend sale"
-        post(1, "Before", message, BitmapFactory.decodeByteArray(png, 0, shortBody))
-        post(2, "After", message, null)
     }
 
     private fun download(
@@ -88,40 +79,8 @@ class NotificationImageDownloaderTest {
         }
     }
 
-    private fun post(
-        id: Int,
-        title: String,
-        text: String,
-        bitmap: Bitmap?,
-    ) {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL, NotificationManager.IMPORTANCE_HIGH))
-        val notification =
-            Notification.Builder(context, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setGroup("image-$id")
-                .apply {
-                    if (bitmap != null) {
-                        setStyle(Notification.BigPictureStyle().bigPicture(bitmap).setSummaryText(text))
-                    }
-                }
-                .build()
-        manager.notify(id, notification)
-    }
-
-    private fun grantNotifications() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand("pm grant ${context.packageName} android.permission.POST_NOTIFICATIONS")
-            .close()
-    }
-
     private companion object {
         const val TAG = "ImageDownloadTest"
-        const val CHANNEL = "image-download"
         const val IMAGE_WIDTH = 1024
         const val IMAGE_HEIGHT = 512
 

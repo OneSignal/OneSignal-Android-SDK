@@ -17,6 +17,10 @@ class ImageCompletenessTests : FunSpec({
         isCompleteImage(pngSignature + ByteArray(16) + pngIend) shouldBe true
     }
 
+    test("a png with bytes after IEND is complete") {
+        isCompleteImage(pngSignature + ByteArray(16) + pngIend + ByteArray(100)) shouldBe true
+    }
+
     test("a png cut off before IEND is incomplete") {
         isCompleteImage(pngSignature + ByteArray(32)) shouldBe false
     }
@@ -30,11 +34,26 @@ class ImageCompletenessTests : FunSpec({
     }
 
     test("a gif that ends with the trailer is complete") {
-        isCompleteImage("GIF89a".toByteArray(Charsets.US_ASCII) + byteArrayOf(0, 0x3B)) shouldBe true
+        isCompleteImage(gif()) shouldBe true
+    }
+
+    test("a gif with bytes after the trailer is complete") {
+        isCompleteImage(gif(trailing = 100)) shouldBe true
     }
 
     test("a gif cut off before the trailer is incomplete") {
-        isCompleteImage("GIF89a".toByteArray(Charsets.US_ASCII) + byteArrayOf(0, 1)) shouldBe false
+        isCompleteImage(gif(withTrailer = false)) shouldBe false
+    }
+
+    test("a gif cut off inside an image block is incomplete") {
+        val cutOff = gif(withTrailer = false) + byteArrayOf(0x2C, 0x3B, 0, 0)
+        isCompleteImage(cutOff) shouldBe false
+    }
+
+    test("a gif with a color table before the trailer is complete") {
+        val screen = byteArrayOf(1, 0, 1, 0, 0x80.toByte(), 0, 0)
+        val body = "GIF89a".toByteArray(Charsets.US_ASCII) + screen + ByteArray(6) + byteArrayOf(0x3B) + ByteArray(4)
+        isCompleteImage(body) shouldBe true
     }
 
     test("a webp whose bytes cover the RIFF size is complete") {
@@ -88,6 +107,16 @@ class ImageCompletenessTests : FunSpec({
         }
     }
 })
+
+private fun gif(
+    withTrailer: Boolean = true,
+    trailing: Int = 0,
+): ByteArray {
+    val screen = byteArrayOf(1, 0, 1, 0, 0, 0, 0)
+    val head = "GIF89a".toByteArray(Charsets.US_ASCII) + screen
+    val trailer = if (withTrailer) byteArrayOf(0x3B) else byteArrayOf()
+    return head + trailer + ByteArray(trailing)
+}
 
 private val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 private val pngIend = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())

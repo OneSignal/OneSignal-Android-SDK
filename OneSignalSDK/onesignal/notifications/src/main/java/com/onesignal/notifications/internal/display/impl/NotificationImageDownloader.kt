@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions")
+
 package com.onesignal.notifications.internal.display.impl
 
 import android.graphics.Bitmap
@@ -72,10 +74,21 @@ private const val WEBP_OFFSET = 8
 private const val WEBP_FOURCC = "WEBP"
 private const val BMP_SIZE_OFFSET = 2
 private const val BMP_HEADER_SIZE = 14L
-private const val PNG_END_WINDOW = 64
 private const val BYTE_MASK = 0xff
 private const val BITS_PER_BYTE = 8
-private const val GIF_TRAILER = 0x3B.toByte()
+private const val GIF_TRAILER = 0x3B
+private const val GIF_HEADER_SIZE = 6
+private const val GIF_SCREEN_DESCRIPTOR_SIZE = 7
+private const val GIF_SCREEN_PACKED_OFFSET = 4
+private const val GIF_IMAGE_SEPARATOR = 0x2C
+private const val GIF_EXTENSION_INTRODUCER = 0x21
+private const val GIF_COLOR_TABLE_FLAG = 0x80
+private const val GIF_COLOR_TABLE_SIZE_MASK = 0x07
+private const val GIF_COLOR_ENTRY_BYTES = 3
+private const val GIF_IMAGE_DESCRIPTOR_SIZE = 10
+private const val GIF_IMAGE_PACKED_OFFSET = 9
+private const val GIF_EXTENSION_HEADER_SIZE = 2
+private const val GIF_LZW_CODE_SIZE_BYTES = 1
 private const val JPEG_MARKER = 0xFF.toByte()
 private const val JPEG_EOI = 0xD9.toByte()
 
@@ -92,16 +105,73 @@ internal fun isCompleteImage(bytes: ByteArray): Boolean {
     return when {
         bytes.startsWithBytes(PNG_SIGNATURE) -> pngEnded(bytes)
         bytes.startsWithBytes(JPEG_SIGNATURE) -> jpegEnded(bytes)
-        bytes.startsWithBytes(GIF87_SIGNATURE) || bytes.startsWithBytes(GIF89_SIGNATURE) -> bytes.last() == GIF_TRAILER
+        bytes.startsWithBytes(GIF87_SIGNATURE) || bytes.startsWithBytes(GIF89_SIGNATURE) -> gifEnded(bytes)
         bytes.startsWithBytes(RIFF_SIGNATURE) && bytes.hasAsciiAt(WEBP_OFFSET, WEBP_FOURCC) -> riffPayloadFits(bytes)
         bytes.startsWithBytes(BMP_SIGNATURE) -> bmpFileFits(bytes)
         else -> true
     }
 }
 
+// IEND can sit before trailing bytes. A cut-off PNG never contains it.
 private fun pngEnded(bytes: ByteArray): Boolean {
-    val windowStart = (bytes.size - PNG_END_WINDOW).coerceAtLeast(0)
-    return indexOfBytes(bytes, PNG_IEND, windowStart) >= 0
+    return indexOfBytes(bytes, PNG_IEND, PNG_SIGNATURE.size) >= 0
+}
+
+private fun gifEnded(bytes: ByteArray): Boolean {
+    val descriptorEnd = GIF_HEADER_SIZE + GIF_SCREEN_DESCRIPTOR_SIZE
+    var index = -1
+    if (bytes.size >= descriptorEnd) {
+        val packed = bytes[GIF_HEADER_SIZE + GIF_SCREEN_PACKED_OFFSET].toInt() and BYTE_MASK
+        val start = descriptorEnd + gifColorBytes(packed)
+        if (start <= bytes.size) index = start
+    }
+    var ended = false
+    while (index in 0 until bytes.size && !ended) {
+        val marker = bytes[index].toInt() and BYTE_MASK
+        if (marker == GIF_TRAILER) {
+            ended = true
+        } else {
+            index = skipGifBlock(bytes, index, marker)
+        }
+    }
+    return ended
+}
+
+private fun gifColorBytes(packed: Int): Int {
+    val entries = 1 shl ((packed and GIF_COLOR_TABLE_SIZE_MASK) + 1)
+    return if ((packed and GIF_COLOR_TABLE_FLAG) == 0) 0 else GIF_COLOR_ENTRY_BYTES * entries
+}
+
+private fun skipGifBlock(
+    bytes: ByteArray,
+    start: Int,
+    marker: Int,
+): Int {
+    val header =
+        when (marker) {
+            GIF_IMAGE_SEPARATOR -> GIF_IMAGE_DESCRIPTOR_SIZE
+            GIF_EXTENSION_INTRODUCER -> GIF_EXTENSION_HEADER_SIZE
+            else -> -1
+        }
+    var cursor = if (header < 0 || start + header > bytes.size) -1 else start + header
+    if (cursor >= 0 && marker == GIF_IMAGE_SEPARATOR) {
+        val packed = bytes[start + GIF_IMAGE_PACKED_OFFSET].toInt() and BYTE_MASK
+        cursor += gifColorBytes(packed) + GIF_LZW_CODE_SIZE_BYTES
+        if (cursor > bytes.size) cursor = -1
+    }
+    var done = -1
+    while (cursor in 0 until bytes.size && done < 0) {
+        val length = bytes[cursor].toInt() and BYTE_MASK
+        val next = cursor + 1 + length
+        if (length == 0) {
+            done = next
+        } else if (next > bytes.size) {
+            cursor = -1
+        } else {
+            cursor = next
+        }
+    }
+    return done
 }
 
 private fun jpegEnded(bytes: ByteArray): Boolean {
