@@ -20,6 +20,7 @@ import com.onesignal.core.internal.startup.IStartableService
 import com.onesignal.core.internal.time.ITime
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
+import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.jwt.JwtTokenStore
 import com.onesignal.user.internal.operations.LoginUserOperation
@@ -38,6 +39,7 @@ import kotlin.math.min
 import kotlin.random.Random
 import kotlin.reflect.KClass
 
+@Suppress("LongParameterList")
 internal class OperationRepo(
     executors: List<IOperationExecutor>,
     private val _operationModelStore: OperationModelStore,
@@ -46,6 +48,7 @@ internal class OperationRepo(
     private val _newRecordState: NewRecordsState,
     private val _jwtTokenStore: JwtTokenStore,
     private val _identityVerificationService: IdentityVerificationService,
+    private val identityModelStore: IdentityModelStore,
 ) : IOperationRepo, IStartableService, IBackgroundService {
 
     internal class OperationQueueItem(
@@ -109,6 +112,7 @@ internal class OperationRepo(
 
     private val executorsMap: Map<String, IOperationExecutor>
     internal val queue = mutableListOf<OperationQueueItem>()
+
     private val inFlightLogins = mutableMapOf<String, OperationQueueItem>()
     private val waiter = WaiterWithValue<LoopWaiterMessage>()
     private var paused = false
@@ -271,9 +275,12 @@ internal class OperationRepo(
             onJwtConfigHydrated(ivRequired)
         }
         _configModelStore.subscribe(consentChangeHandler)
+        // Work enqueued while saved work loads reaches the queue only after the JWT prune, so the
+        // prune also keeps the user who was current when loading began, in case they log out.
+        val userAtStart = identityModelStore.model.externalId
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
-            loadSavedOperations()
+            loadSavedOperations(userAtStart)
             processQueueForever()
         }
     }
@@ -926,7 +933,7 @@ internal class OperationRepo(
      * NOTE: Sometimes the loading might take longer than expected due to I/O reads from disk,
      *       so always ensure this is call off the main thread.
      */
-    internal fun loadSavedOperations() {
+    internal fun loadSavedOperations(userAtStart: String? = null) {
         _operationModelStore.loadOperations()
         for (operation in _operationModelStore.list().reversed()) {
             internalEnqueue(
@@ -936,7 +943,17 @@ internal class OperationRepo(
                 index = 0,
             )
         }
+        pruneJwtsWithoutWork(userAtStart)
         initialized.complete(Unit)
+    }
+
+    // Only the current user and users with work can still sign a request. Runs before the queue
+    // starts, so no op has been taken off it to execute yet.
+    private fun pruneJwtsWithoutWork(userAtStart: String?) {
+        val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
+        userAtStart?.let { keep.add(it) }
+        identityModelStore.model.externalId?.let { keep.add(it) }
+        _jwtTokenStore.pruneToExternalIds(keep)
     }
 
     companion object {
