@@ -4,6 +4,7 @@ import com.onesignal.LoginData
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.common.IDManager
 import com.onesignal.common.PIIHasher
+import com.onesignal.common.hasNullByte
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.LoginWaitMetadata
@@ -46,6 +47,14 @@ internal class LoginHelper(
         if (jwt != null) jwtTokenStore.putJwt(externalId, jwt) else jwtTokenStore.clearAsk(externalId)
     }
 
+    private fun usableLoginJwt(jwt: String?): String? {
+        val usable = jwt?.takeUnless { it.isEmpty() || hasNullByte(it) }
+        if (jwt != null && usable == null) {
+            Logging.warn("login: ignoring jwtBearerToken that is empty or contains a null byte")
+        }
+        return usable
+    }
+
     /**
      * Switch local identity under the login lock. Null [LoginSwitchResult.context] means do not enqueue.
      */
@@ -54,7 +63,7 @@ internal class LoginHelper(
         jwtBearerToken: String? = null,
         profile: OneSignalUserProfile? = null,
     ): LoginSwitchResult {
-        val jwt = jwtBearerToken?.ifEmpty { null }
+        val jwt = usableLoginJwt(jwtBearerToken)
         synchronized(lock) {
             val currentExternalId = identityModelStore.model.externalId
             val currentOneSignalId = identityModelStore.model.onesignalId

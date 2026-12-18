@@ -20,8 +20,9 @@ import org.json.JSONObject
  *  - SDK-internal subscribers via [IJwtUpdateListener] ([addInternalUpdateListener]).
  *  - Developer-facing subscribers via [IUserJwtInvalidatedListener]
  *    ([addUserJwtInvalidatedListener]), asked once per externalId until a token is stored for it.
- *    Like iOS, a listener added later is told every ask still unanswered. Asks are kept in memory
- *    only, so a new session asks again for work that is still waiting on a token.
+ *    Like iOS, a listener added later is told every ask still unanswered, and adding one already
+ *    registered keeps a single registration but replays those asks to it again. Asks are kept in
+ *    memory only, so a new session asks again for work that is still waiting on a token.
  */
 @Suppress("TooManyFunctions") // token storage plus the iOS-style ask bookkeeping
 class JwtTokenStore(
@@ -33,7 +34,7 @@ class JwtTokenStore(
 
     // Guarded by `tokens`, like the asks, so a listener added while an ask is being delivered is
     // told about it exactly once: by that delivery or by its own replay, never both.
-    private val publicInvalidatedListeners = mutableListOf<IUserJwtInvalidatedListener>()
+    private val publicInvalidatedListeners = LinkedHashSet<IUserJwtInvalidatedListener>()
 
     // externalId -> number of the ask still unanswered for it.
     private val askedForToken = LinkedHashMap<String, Long>()
@@ -49,7 +50,10 @@ class JwtTokenStore(
     /** Unsubscribes a previously added SDK-internal [IJwtUpdateListener]. */
     fun removeInternalUpdateListener(listener: IJwtUpdateListener) = internalUpdateListeners.unsubscribe(listener)
 
-    /** Subscribes a developer-facing listener and replays every ask still unanswered to it. */
+    /**
+     * Subscribes a developer-facing listener and replays every ask still unanswered to it. Adding
+     * a listener already subscribed does not register it twice; it only replays.
+     */
     fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
         val pending =
             synchronized(tokens) {

@@ -20,6 +20,7 @@ import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
 import com.onesignal.user.internal.subscriptions.SubscriptionType
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -734,6 +735,65 @@ class LoginHelperTests : FunSpec({
 
         jwtTokenStore.getJwt(currentExternalId) shouldBe "old-jwt"
         verify(exactly = 0) { mockOperationRepo.forceExecuteOperations() }
+    }
+
+    test("login with same externalId + JWT containing a null byte keeps the stored token") {
+        val mockIdentityModelStore =
+            MockHelper.identityModelStore { model ->
+                model.externalId = currentExternalId
+                model.onesignalId = currentOneSignalId
+            }
+        val mockOperationRepo = mockk<IOperationRepo>(relaxed = true)
+        val mockConfigModel = mockk<ConfigModel>()
+        every { mockConfigModel.appId } returns appId
+        every { mockConfigModel.useIdentityVerification } returns JwtRequirement.NOT_REQUIRED
+        val jwtTokenStore = JwtTokenStore(MockPreferencesService())
+        jwtTokenStore.putJwt(currentExternalId, "old-jwt")
+
+        val loginHelper =
+            LoginHelper(
+                identityModelStore = mockIdentityModelStore,
+                userSwitcher = mockk(relaxed = true),
+                operationRepo = mockOperationRepo,
+                configModel = mockConfigModel,
+                jwtTokenStore = jwtTokenStore,
+                lock = Any(),
+                subscriptionModelStore = mockk(relaxed = true),
+            )
+
+        loginHelper.switchUser(currentExternalId, jwtBearerToken = "bad\u0000jwt").context shouldBe null
+
+        jwtTokenStore.getJwt(currentExternalId) shouldBe "old-jwt"
+        verify(exactly = 0) { mockOperationRepo.forceExecuteOperations() }
+    }
+
+    test("login as another user with an unusable JWT stores nothing and acts tokenless") {
+        val mockIdentityModelStore =
+            MockHelper.identityModelStore { model ->
+                model.externalId = currentExternalId
+                model.onesignalId = currentOneSignalId
+            }
+        val mockConfigModel = mockk<ConfigModel>()
+        every { mockConfigModel.appId } returns appId
+        every { mockConfigModel.useIdentityVerification } returns JwtRequirement.REQUIRED
+        val jwtTokenStore = JwtTokenStore(MockPreferencesService())
+        jwtTokenStore.askForToken(newExternalId)
+
+        val loginHelper =
+            LoginHelper(
+                identityModelStore = mockIdentityModelStore,
+                userSwitcher = mockk(relaxed = true),
+                operationRepo = mockk(relaxed = true),
+                configModel = mockConfigModel,
+                jwtTokenStore = jwtTokenStore,
+                lock = Any(),
+                subscriptionModelStore = mockk(relaxed = true),
+            )
+
+        loginHelper.switchUser(newExternalId, jwtBearerToken = "bad\u0000jwt").context shouldNotBe null
+
+        jwtTokenStore.getJwt(newExternalId) shouldBe null
+        jwtTokenStore.pendingTokenAsks() shouldBe emptyList()
     }
 
     test("tokenless login as another user lets the app be asked for that user's token again") {
