@@ -835,13 +835,18 @@ private fun updateSessionOperation(
     endTime: Long? = null,
 ): UpdateSessionOperation? =
     withSessionIds(session, if (endTime != null) "ending" else "updating") { resolvedAppId, onesignalId, subscriptionId ->
+        // The end is on the wall clock, which can be set back mid-session; the duration is monotonic.
+        val minEndTime = session.sessionsApiStartTime + activeDuration
+        if (endTime != null && endTime < minEndTime) {
+            Logging.debug("SessionService: raising end time $endTime to $minEndTime, the clock was set back")
+        }
         UpdateSessionOperation(
             appId = resolvedAppId,
             sessionId = session.localSessionId,
             onesignalId = onesignalId,
             subscriptionId = subscriptionId,
             activeDuration = activeDuration,
-            endTime = endTime,
+            endTime = endTime?.coerceAtLeast(minEndTime),
         )
     }
 

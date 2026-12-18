@@ -14,20 +14,21 @@ class NewRecordsState(
     private val _configModelStore: ConfigModelStore,
 ) {
     // Key = a string id
-    // Value = A Timestamp in ms of when the id was created
+    // Value = ITime.elapsedRealtimeMillis when the id was created. Monotonic so a wall-clock change
+    // can't hold ops back; safe because records only live in memory.
     private val records: MutableMap<String, Long> = mutableMapOf()
 
     fun add(key: String) {
-        records[key] = _time.currentTimeMillis
+        records[key] = _time.elapsedRealtimeMillis
     }
 
     fun canAccess(key: String): Boolean {
         val timeLastMovedOrCreated = records[key] ?: return true
-        return _time.currentTimeMillis - timeLastMovedOrCreated >= _configModelStore.model.opRepoPostCreateDelay
+        return _time.elapsedRealtimeMillis - timeLastMovedOrCreated >= _configModelStore.model.opRepoPostCreateDelay
     }
 
     fun isInMissingRetryWindow(key: String): Boolean {
         val timeLastMovedOrCreated = records[key] ?: return false
-        return _time.currentTimeMillis - timeLastMovedOrCreated <= _configModelStore.model.opRepoPostCreateRetryUpTo
+        return _time.elapsedRealtimeMillis - timeLastMovedOrCreated <= _configModelStore.model.opRepoPostCreateRetryUpTo
     }
 }

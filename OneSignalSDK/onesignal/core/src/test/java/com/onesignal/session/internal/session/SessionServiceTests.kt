@@ -1260,6 +1260,7 @@ class SessionServiceTests : FunSpec({
             it.onesignalId = Mocks.ONESIGNAL_ID
             it.subscriptionId = Mocks.SUBSCRIPTION_ID
             it.appId = MockHelper.DEFAULT_APP_ID
+            it.startTime = 500L
             it.focusTime = 500L
             it.unfocusTime = 900L
             it.activeDuration = 400L
@@ -1280,6 +1281,29 @@ class SessionServiceTests : FunSpec({
         coVerify(exactly = 0) { mocks.operationRepo.enqueueAndWait(any(), any()) }
     }
 
+    test("session whose clock was set back before it ended doesn't end before its start plus duration") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        val startTime = mocks.currentTime
+        mocks.currentTime -= 60 * 60_000L
+        mocks.advanceTime(HEARTBEAT_MS)
+        sessionService.onUnfocused()
+
+        // When
+        mocks.passFocusTimeout()
+        sessionService.backgroundRun()
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.activeDuration shouldBe HEARTBEAT_MS
+        end.endTime shouldBe startTime + HEARTBEAT_MS
+    }
+
     test("cold start after a kill while focused ends the previous session at its last focus") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
@@ -1291,6 +1315,7 @@ class SessionServiceTests : FunSpec({
             it.onesignalId = Mocks.ONESIGNAL_ID
             it.subscriptionId = Mocks.SUBSCRIPTION_ID
             it.appId = MockHelper.DEFAULT_APP_ID
+            it.startTime = 100L
             it.unfocusTime = 300L
             it.focusTime = 500L
         }
@@ -2777,6 +2802,7 @@ class SessionServiceTests : FunSpec({
         val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
         sessionService.onFocus(false)
         mocks.advanceTime(MINUTE_MS)
+        mocks.currentTime += MINUTE_MS
         sessionService.onUnfocused()
         sessionService.onFocus(false)
         val localSessionId = sessionModelStore.model.localSessionId
