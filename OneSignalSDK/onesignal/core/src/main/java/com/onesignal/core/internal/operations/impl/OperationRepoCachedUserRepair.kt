@@ -34,7 +34,8 @@ import java.util.UUID
  *   queue that login before the saved operations load, and the login comes without one. Alone it
  *   would create the user without the push subscription, and nothing adds it later.
  * - When a login for the user was saved while it waited on a local id that nothing queued can
- *   create, it clears that dependency. Changing the operation saves it.
+ *   create, it clears that dependency, and adds the create-subscription if that one is missing.
+ *   Changing the operation saves it.
  * - When no login for the user is queued, it adds one, with the create-subscription if that one is
  *   missing too.
  *
@@ -57,11 +58,18 @@ internal fun OperationRepo.repairCachedLocalUser(
     val ownLogins = queued.filterIsInstance<LoginUserOperation>().filter { it.userIdOrNull() == user.onesignalId }
     val createPush = user.missingCreateSubscription(queued)
     val reasonToSkip = user.reasonNotToAddCreateOperations(identityVerification)
+
+    fun addCreatePush(): Boolean =
+        createPush != null && reasonToSkip == null &&
+            addAfterSavedOperations(user, listOf(createPush), enqueuedThisProcess, store, bucket)
+
     return when {
-        isCreatable(user.onesignalId, queued) ->
-            createPush != null && reasonToSkip == null &&
-                addAfterSavedOperations(user, listOf(createPush), enqueuedThisProcess, store, bucket)
-        ownLogins.isNotEmpty() -> releaseSavedLogins(user, ownLogins, enqueuedThisProcess)
+        isCreatable(user.onesignalId, queued) -> addCreatePush()
+        ownLogins.isNotEmpty() -> {
+            val released = releaseSavedLogins(user, ownLogins, enqueuedThisProcess)
+            if (released) addCreatePush()
+            released
+        }
         reasonToSkip != null -> {
             Logging.debug("OperationRepo: nothing queued can create the cached user ${user.onesignalId}. Left as is because $reasonToSkip.")
             false

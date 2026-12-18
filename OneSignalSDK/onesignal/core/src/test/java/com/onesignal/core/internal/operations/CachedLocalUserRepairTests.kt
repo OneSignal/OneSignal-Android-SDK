@@ -20,6 +20,7 @@ import com.onesignal.user.internal.operations.LoginUserFromSubscriptionOperation
 import com.onesignal.user.internal.operations.LoginUserOperation
 import com.onesignal.user.internal.operations.SetPropertyOperation
 import com.onesignal.user.internal.operations.TrackSessionStartOperation
+import com.onesignal.user.internal.operations.TransferSubscriptionOperation
 import com.onesignal.user.internal.operations.impl.executors.LoginUserFromSubscriptionOperationExecutor
 import com.onesignal.user.internal.operations.impl.executors.LoginUserOperationExecutor
 import com.onesignal.user.internal.operations.impl.executors.SubscriptionOperationExecutor
@@ -367,6 +368,31 @@ class CachedLocalUserRepairTests : FunSpec({
         val savedLogin = JSONArray(prefs.operationsJson()).getJSONObject(2)
         savedLogin.has("existingOnesignalId") shouldBe false
         savedLogin.getString("externalId") shouldBe EXTERNAL_ID
+    }
+
+    test("a released login gets a create-subscription when an older SDK saved a transfer-subscription instead") {
+        // Given: an install that an SDK before 5.1.36 left stuck. Those versions queued a
+        // transfer-subscription at login instead of a create-subscription. It names the push
+        // subscription by its id and nothing else, and that subscription was never created. Sent
+        // as it is, Create User gets a local id and the server rejects it.
+        val transfer = TransferSubscriptionOperation(APP_ID, PUSH_ID, IDENTIFIED_ID, null)
+        val prefs = savedOperations(transfer, login(IDENTIFIED_ID, EXTERNAL_ID, existingOnesignalId = ANONYMOUS_ID))
+        val harness = Harness(prefs, cachedUser(IDENTIFIED_ID, EXTERNAL_ID))
+
+        // When
+        harness.operationRepo.loadSavedOperations()
+
+        // Then: the login is released, and the create-subscription comes after the transfer, so
+        // Create User sends its values
+        val expected =
+            listOf(
+                "transfer-subscription $IDENTIFIED_ID $PUSH_ID",
+                "login-user $IDENTIFIED_ID",
+                "create-subscription $IDENTIFIED_ID $PUSH_ID",
+            )
+        harness.queued() shouldBe expected
+        harness.persisted() shouldBe expected
+        harness.queuedLogin(IDENTIFIED_ID).existingOnesignalId shouldBe null
     }
 
     test("the repaired identified user is created with its subscription, and a same-id login retry succeeds") {

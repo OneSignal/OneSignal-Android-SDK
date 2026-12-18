@@ -24,6 +24,7 @@ import com.onesignal.user.internal.operations.CreateSubscriptionOperation
 import com.onesignal.user.internal.operations.ExecutorMocks.Companion.getNewRecordState
 import com.onesignal.user.internal.operations.LoginUserOperation
 import com.onesignal.user.internal.operations.SetPropertyOperation
+import com.onesignal.user.internal.operations.TransferSubscriptionOperation
 import com.onesignal.user.internal.operations.impl.executors.IdentityOperationExecutor
 import com.onesignal.user.internal.operations.impl.executors.LoginUserOperationExecutor
 import com.onesignal.user.internal.operations.impl.executors.RefreshUserOperationExecutor
@@ -307,5 +308,42 @@ class CachedLocalUserRepairRequestTests : FunSpec({
         // receive a push, because nothing queued later can create it.
         harness.configModelStore.model.pushSubscriptionId shouldBe "backend-push-id"
         harness.subscriptionModelStore.get("backend-push-id")!!.address shouldBe "push-token"
+    }
+
+    test("an install that an SDK before 5.1.36 left stuck is created without sending a local subscription id") {
+        // Given: the identified stuck state above, saved by an older SDK. Until 5.1.36 a login
+        // queued a transfer-subscription instead of a create-subscription, and here the push
+        // subscription it names was never created either. A transfer carries only the id, and the
+        // server answers a Create User that has a local id in it with a 400.
+        val pushId = "local-push"
+        val snapshot =
+            CachedLocalUser(
+                APP_ID,
+                IDENTIFIED_ID,
+                EXTERNAL_ID,
+                CachedLocalUser.PushSubscription(pushId, SubscriptionType.PUSH, "push-token", true, SubscriptionStatus.SUBSCRIBED),
+                hasLegacySyncValues = false,
+            )
+        val harness =
+            RequestHarness(
+                savedOperations =
+                listOf(
+                    TransferSubscriptionOperation(APP_ID, pushId, IDENTIFIED_ID, null),
+                    LoginUserOperation(APP_ID, IDENTIFIED_ID, EXTERNAL_ID, ANONYMOUS_ID),
+                ),
+                cachedUser = snapshot,
+                pushSubscriptionId = pushId,
+            )
+
+        // When
+        harness.startAndAwaitFirstRequest()
+
+        // Then: one Create User, with the push subscription's values and no local id
+        harness.requests.size shouldBe 1
+        val request = harness.requests.single()
+        request.identities shouldBe mapOf(IdentityConstants.EXTERNAL_ID to EXTERNAL_ID)
+        request.subscriptions.map { it.id } shouldBe listOf(null)
+        request.subscriptions.map { it.token } shouldBe listOf("push-token")
+        harness.configModelStore.model.pushSubscriptionId shouldBe "backend-push-id"
     }
 })
