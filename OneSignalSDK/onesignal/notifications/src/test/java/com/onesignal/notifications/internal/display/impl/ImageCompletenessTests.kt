@@ -6,6 +6,7 @@ import com.onesignal.debug.internal.logging.Logging
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
@@ -25,12 +26,23 @@ class ImageCompletenessTests : FunSpec({
         isCompleteImage(pngSignature + ByteArray(32)) shouldBe false
     }
 
-    test("a jpeg that contains the end marker is complete") {
-        isCompleteImage(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0, 0, 0, 0, 0xFF.toByte(), 0xD9.toByte())) shouldBe true
+    test("a jpeg that reaches an end marker is complete") {
+        isCompleteImage(jpegSoi + jpegSegment(0xE0) + jpegEoi + byteArrayOf(9, 9)) shouldBe true
     }
 
     test("a jpeg without the end marker is incomplete") {
         isCompleteImage(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0, 0, 0, 0, 0, 1)) shouldBe false
+    }
+
+    test("a jpeg thumbnail end marker does not finish the file") {
+        val thumbnail = jpegSoi + jpegEoi
+        val body = jpegSoi + jpegSegment(0xE1, thumbnail) + jpegSegment(0xDA) + byteArrayOf(1, 2, 3)
+        isCompleteImage(body) shouldBe false
+    }
+
+    test("a jpeg scan that reaches the end marker is complete") {
+        val entropy = byteArrayOf(1, 0xFF.toByte(), 0, 2, 0xFF.toByte(), 0xD0.toByte(), 3)
+        isCompleteImage(jpegSoi + jpegSegment(0xDA) + entropy + jpegEoi) shouldBe true
     }
 
     test("a gif that ends with the trailer is complete") {
@@ -41,8 +53,12 @@ class ImageCompletenessTests : FunSpec({
         isCompleteImage(gif(trailing = 100)) shouldBe true
     }
 
-    test("a gif cut off before the trailer is incomplete") {
-        isCompleteImage(gif(withTrailer = false)) shouldBe false
+    test("a gif with no trailer is complete") {
+        isCompleteImage(gif(withTrailer = false)) shouldBe true
+    }
+
+    test("a gif image block with no trailer is complete") {
+        isCompleteImage(gif(withTrailer = false) + gifImageBlock()) shouldBe true
     }
 
     test("a gif cut off inside an image block is incomplete") {
@@ -80,6 +96,18 @@ class ImageCompletenessTests : FunSpec({
         isCompleteImage("not-image".toByteArray(Charsets.US_ASCII)) shouldBe true
     }
 
+    test("a body larger than the cap ends early") {
+        val read = readImageBody(ByteArrayInputStream(ByteArray(32)), maxBytes = 16)
+        read.endedEarly shouldBe true
+        read.bytes.size shouldBe 16
+    }
+
+    test("a body within the cap is kept") {
+        val read = readImageBody(ByteArrayInputStream(ByteArray(8)), maxBytes = 16)
+        read.endedEarly shouldBe false
+        read.bytes.size shouldBe 8
+    }
+
     test("a png cut off before IEND is dropped") {
         val body = pngSignature + ByteArray(64)
         val log = captureDownload(body, sendBytes = body.size, advertisedLength = body.size, abort = false)
@@ -107,6 +135,37 @@ class ImageCompletenessTests : FunSpec({
         }
     }
 })
+
+private val jpegSoi = byteArrayOf(0xFF.toByte(), 0xD8.toByte())
+private val jpegEoi = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+
+private fun jpegSegment(
+    marker: Int,
+    payload: ByteArray = byteArrayOf(),
+): ByteArray {
+    val length = payload.size + 2
+    return byteArrayOf(0xFF.toByte(), marker.toByte(), (length shr 8).toByte(), length.toByte()) + payload
+}
+
+private fun gifImageBlock(): ByteArray {
+    return byteArrayOf(
+        0x2C,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        2,
+        2,
+        0,
+        0,
+        0,
+    )
+}
 
 private fun gif(
     withTrailer: Boolean = true,

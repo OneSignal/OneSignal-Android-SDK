@@ -43,19 +43,8 @@ internal object NotificationImageDownloader {
     }
 
     private fun readBody(input: InputStream): Body {
-        val buffer = ByteArrayOutputStream()
-        val chunk = ByteArray(READ_CHUNK)
-        var endedEarly = false
-        try {
-            while (true) {
-                val count = input.read(chunk)
-                if (count < 0) break
-                buffer.write(chunk, 0, count)
-            }
-        } catch (_: IOException) {
-            endedEarly = true
-        }
-        return Body(buffer.toByteArray(), endedEarly)
+        val read = readImageBody(input, MAX_IMAGE_BYTES)
+        return Body(read.bytes, read.endedEarly)
     }
 
     private class Body(
@@ -65,6 +54,9 @@ internal object NotificationImageDownloader {
 }
 
 private const val READ_CHUNK = 8192
+
+// Past this size the body is dropped. The buffer must not grow without a limit.
+private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
 private const val SHORTEST_HEADER = 8
 private const val UINT32_BYTES = 4
 private const val RIFF_HEADER_SIZE = 12
@@ -91,6 +83,14 @@ private const val GIF_EXTENSION_HEADER_SIZE = 2
 private const val GIF_LZW_CODE_SIZE_BYTES = 1
 private const val JPEG_MARKER = 0xFF.toByte()
 private const val JPEG_EOI = 0xD9.toByte()
+private const val JPEG_SOS = 0xDA.toByte()
+private const val JPEG_STUFFED = 0x00.toByte()
+private const val JPEG_TEM = 0x01
+private const val JPEG_SOI = 0xD8
+private const val JPEG_EOI_CODE = 0xD9
+private const val JPEG_RST_FIRST = 0xD0
+private const val JPEG_RST_LAST = 0xD7
+private const val JPEG_LENGTH_BYTES = 2
 
 private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 private val PNG_IEND = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
@@ -117,24 +117,23 @@ private fun pngEnded(bytes: ByteArray): Boolean {
     return indexOfBytes(bytes, PNG_IEND, PNG_SIGNATURE.size) >= 0
 }
 
+// Some encoders omit the trailer. The file is complete when every block ends, or when the trailer is present.
 private fun gifEnded(bytes: ByteArray): Boolean {
-    val descriptorEnd = GIF_HEADER_SIZE + GIF_SCREEN_DESCRIPTOR_SIZE
-    var index = -1
-    if (bytes.size >= descriptorEnd) {
-        val packed = bytes[GIF_HEADER_SIZE + GIF_SCREEN_PACKED_OFFSET].toInt() and BYTE_MASK
-        val start = descriptorEnd + gifColorBytes(packed)
-        if (start <= bytes.size) index = start
-    }
-    var ended = false
-    while (index in 0 until bytes.size && !ended) {
+    var index = gifImageStart(bytes)
+    while (index in 0 until bytes.size) {
         val marker = bytes[index].toInt() and BYTE_MASK
-        if (marker == GIF_TRAILER) {
-            ended = true
-        } else {
-            index = skipGifBlock(bytes, index, marker)
-        }
+        if (marker == GIF_TRAILER) return true
+        index = skipGifBlock(bytes, index, marker)
     }
-    return ended
+    return index == bytes.size
+}
+
+private fun gifImageStart(bytes: ByteArray): Int {
+    val descriptorEnd = GIF_HEADER_SIZE + GIF_SCREEN_DESCRIPTOR_SIZE
+    if (bytes.size < descriptorEnd) return -1
+    val packed = bytes[GIF_HEADER_SIZE + GIF_SCREEN_PACKED_OFFSET].toInt() and BYTE_MASK
+    val start = descriptorEnd + gifColorBytes(packed)
+    return if (start <= bytes.size) start else -1
 }
 
 private fun gifColorBytes(packed: Int): Int {
@@ -174,13 +173,85 @@ private fun skipGifBlock(
     return done
 }
 
+// An FF D9 inside a segment is a thumbnail. Only an EOI marker ends the file.
 private fun jpegEnded(bytes: ByteArray): Boolean {
-    var index = 0
-    while (index < bytes.size - 1) {
-        if (bytes[index] == JPEG_MARKER && bytes[index + 1] == JPEG_EOI) return true
-        index++
+    var index = JPEG_SIGNATURE.size
+    var ended = false
+    while (index in 0 until bytes.size && !ended) {
+        val markerAt = nextJpegMarker(bytes, index)
+        if (markerAt < 0) {
+            index = -1
+        } else if (bytes[markerAt] == JPEG_EOI) {
+            ended = true
+        } else {
+            index = skipJpegSegment(bytes, markerAt)
+        }
     }
-    return false
+    return ended
+}
+
+private fun nextJpegMarker(
+    bytes: ByteArray,
+    start: Int,
+): Int {
+    var index = start
+    if (index >= bytes.size || bytes[index] != JPEG_MARKER) return -1
+    index++
+    while (index < bytes.size && bytes[index] == JPEG_MARKER) index++
+    return if (index < bytes.size) index else -1
+}
+
+private fun skipJpegSegment(
+    bytes: ByteArray,
+    markerAt: Int,
+): Int {
+    val marker = bytes[markerAt]
+    val end = if (jpegMarkerHasNoLength(marker)) markerAt + 1 else jpegSegmentEnd(bytes, markerAt + 1)
+    return if (marker == JPEG_SOS && end >= 0) jpegScanEnd(bytes, end) else end
+}
+
+private fun jpegMarkerHasNoLength(marker: Byte): Boolean {
+    val code = marker.toInt() and BYTE_MASK
+    return code == JPEG_TEM || code == JPEG_SOI || code == JPEG_EOI_CODE || code in JPEG_RST_FIRST..JPEG_RST_LAST
+}
+
+private fun jpegSegmentEnd(
+    bytes: ByteArray,
+    lengthAt: Int,
+): Int {
+    if (lengthAt + 1 >= bytes.size) return -1
+    val length = (bytes[lengthAt].toInt() and BYTE_MASK shl BITS_PER_BYTE) or (bytes[lengthAt + 1].toInt() and BYTE_MASK)
+    val end = lengthAt + length
+    return if (length >= JPEG_LENGTH_BYTES && end <= bytes.size) end else -1
+}
+
+private fun jpegScanEnd(
+    bytes: ByteArray,
+    start: Int,
+): Int {
+    var index = start
+    var marker = -1
+    while (index < bytes.size && marker < 0) {
+        if (bytes[index] != JPEG_MARKER) {
+            index++
+        } else {
+            val codeAt = nextJpegMarker(bytes, index)
+            val code = if (codeAt < 0) JPEG_STUFFED else bytes[codeAt]
+            if (codeAt < 0) {
+                index = bytes.size
+            } else if (code == JPEG_STUFFED || jpegRestart(code)) {
+                index = codeAt + 1
+            } else {
+                marker = codeAt - 1
+            }
+        }
+    }
+    return marker
+}
+
+private fun jpegRestart(marker: Byte): Boolean {
+    val code = marker.toInt() and BYTE_MASK
+    return code in JPEG_RST_FIRST..JPEG_RST_LAST
 }
 
 private fun riffPayloadFits(bytes: ByteArray): Boolean {
@@ -215,6 +286,33 @@ private fun ByteArray.hasAsciiAt(
 ): Boolean {
     if (offset + ascii.length > size) return false
     return ascii.indices.all { this[offset + it] == ascii[it].code.toByte() }
+}
+
+internal class ImageBody(
+    val bytes: ByteArray,
+    val endedEarly: Boolean,
+)
+
+internal fun readImageBody(
+    input: InputStream,
+    maxBytes: Int,
+): ImageBody {
+    val buffer = ByteArrayOutputStream()
+    val chunk = ByteArray(READ_CHUNK)
+    var endedEarly = false
+    var total = 0
+    try {
+        while (total < maxBytes && !endedEarly) {
+            val count = input.read(chunk, 0, minOf(chunk.size, maxBytes - total))
+            if (count < 0) break
+            buffer.write(chunk, 0, count)
+            total += count
+        }
+        if (!endedEarly && total == maxBytes && input.read() >= 0) endedEarly = true
+    } catch (_: IOException) {
+        endedEarly = true
+    }
+    return ImageBody(buffer.toByteArray(), endedEarly)
 }
 
 private fun indexOfBytes(
