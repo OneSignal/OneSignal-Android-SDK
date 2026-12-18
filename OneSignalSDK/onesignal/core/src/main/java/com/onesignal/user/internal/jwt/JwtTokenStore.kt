@@ -32,8 +32,9 @@ class JwtTokenStore(
     private var isLoaded: Boolean = false
     private val internalUpdateListeners = EventProducer<IJwtUpdateListener>()
 
-    // Guarded by `tokens`, like the asks, so a listener added while an ask is being delivered is
-    // told about it exactly once: by that delivery or by its own replay, never both.
+    // Guarded by `tokens`, like the asks, so a new listener added while an ask is being delivered
+    // is told about it exactly once: by that delivery or by its own replay, never both. Re-adding a
+    // listener already held replays to it on purpose, so it may hear an in-flight ask twice.
     private val publicInvalidatedListeners = LinkedHashSet<IUserJwtInvalidatedListener>()
 
     // externalId -> number of the ask still unanswered for it.
