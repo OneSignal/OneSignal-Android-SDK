@@ -983,11 +983,11 @@ internal class OperationRepo(
      *       so always ensure this is call off the main thread.
      */
     override fun hasSessionCreate(localSessionId: String): Boolean =
-        initialized.isCompleted &&
-            synchronized(queue) {
-                sessionQueuePolicy.isCreateDone(localSessionId) ||
-                    _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId }
-            }
+        synchronized(queue) {
+            // Session state loads with its store, so a sent or dropped create is known before saved operations load.
+            sessionQueuePolicy.isCreateDone(localSessionId) ||
+                (initialized.isCompleted && _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId })
+        }
 
     internal fun loadSavedOperations() {
         _operationModelStore.loadOperations()

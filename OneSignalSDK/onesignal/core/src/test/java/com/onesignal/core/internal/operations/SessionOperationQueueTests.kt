@@ -392,7 +392,7 @@ class SessionOperationQueueTests : FunSpec({
         mocks.operationRepo.hasSessionCreate("local-s1") shouldBe true
     }
 
-    test("hasSessionCreate stays true after the create is dropped, across a restart") {
+    test("hasSessionCreate stays true after the create is dropped, across a restart, before saved operations load") {
         // Given
         val prefs = MockPreferencesService()
         val mocks = SessionQueueMocks(prefs)
@@ -408,6 +408,7 @@ class SessionOperationQueueTests : FunSpec({
         // Then
         mocks.operationRepo.hasSessionCreate("local-s1") shouldBe true
         val restarted = SessionQueueMocks(prefs)
+        restarted.operationRepo.hasSessionCreate("local-s1") shouldBe true
         restarted.operationRepo.loadSavedOperations()
         restarted.operationRepo.hasSessionCreate("local-s1") shouldBe true
     }
