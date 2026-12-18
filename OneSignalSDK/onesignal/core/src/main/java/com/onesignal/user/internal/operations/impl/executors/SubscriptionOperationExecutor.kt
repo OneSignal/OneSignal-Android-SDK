@@ -245,8 +245,9 @@ internal class SubscriptionOperationExecutor(
         startingOperation: UpdateSubscriptionOperation,
         operations: List<Operation>,
     ): ExecutionResponse {
-        // the effective enabled/address is the last update performed
-        val lastOperation = operations.last() as UpdateSubscriptionOperation
+        // the effective enabled/address is the last update performed. A create for the same
+        // subscription can follow it, when the cached user repair added one after the saved operations.
+        val lastOperation = operations.filterIsInstance<UpdateSubscriptionOperation>().last()
         try {
             val subscription =
                 SubscriptionObject(

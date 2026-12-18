@@ -10,6 +10,7 @@ import com.onesignal.common.safeString
 import com.onesignal.common.services.ServiceProvider
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.config.ConfigModel
+import com.onesignal.core.internal.operations.CachedLocalUser
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.preferences.IPreferencesService
 import com.onesignal.core.internal.preferences.clearLegacyPlayerId
@@ -21,6 +22,7 @@ import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.identity.hasOneSignalId
 import com.onesignal.user.internal.operations.LoginUserFromSubscriptionOperation
 import com.onesignal.user.internal.operations.LoginUserOperation
+import com.onesignal.user.internal.operations.impl.listeners.SubscriptionModelStoreListener
 import com.onesignal.user.internal.properties.PropertiesModel
 import com.onesignal.user.internal.properties.PropertiesModelStore
 import com.onesignal.user.internal.subscriptions.SubscriptionModel
@@ -132,7 +134,54 @@ class UserSwitcher(
             }
         } else {
             Logging.debug("initWithContext: using cached user ${identityModelStore.model.onesignalId}")
+            cachedLocalUser()?.let { operationRepo.setCachedLocalUser(it) }
         }
+    }
+
+    /**
+     * Describes the cached user for the operation repo when its onesignalId is still local, which
+     * means the server has not created it yet. If the process that made this user died before its
+     * create operations were saved, the repo puts them back from this snapshot.
+     *
+     * It is taken here because nothing can have switched users yet. Null for a user the server
+     * already has, and when the saved models cannot be read, so that a bad model costs the repair
+     * and not the init this runs in.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun cachedLocalUser(): CachedLocalUser? =
+        try {
+            val identity = identityModelStore.model
+            if (idManager.isLocalId(identity.onesignalId)) {
+                val push = cachedPushSubscription()
+                CachedLocalUser(
+                    appId = configModel.appId,
+                    onesignalId = identity.onesignalId,
+                    externalId = identity.externalId,
+                    pushSubscription = push?.let(::pushSubscriptionSnapshot),
+                    hasLegacySyncValues = preferencesService.getLegacyUserSyncValues() != null,
+                )
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Logging.warn("initWithContext: could not read the cached user, so it will not be checked for missing create operations", e)
+            null
+        }
+
+    /**
+     * The device's push subscription model. A migration from SDK 5.2.0-beta could leave the config
+     * without its id. RecoverConfigPushSubscription then takes the first push model, but it starts
+     * after initUser, so the same rule applies here.
+     */
+    private fun cachedPushSubscription(): SubscriptionModel? {
+        val models = subscriptionModelStore.list()
+        val id = configModel.pushSubscriptionId ?: return models.firstOrNull { it.type == SubscriptionType.PUSH }
+        return models.firstOrNull { it.id == id }
+    }
+
+    private fun pushSubscriptionSnapshot(model: SubscriptionModel): CachedLocalUser.PushSubscription {
+        val (enabled, status) = SubscriptionModelStoreListener.getSubscriptionEnabledAndStatus(model)
+        return CachedLocalUser.PushSubscription(model.id, model.type, model.address, enabled, status)
     }
 
     /**

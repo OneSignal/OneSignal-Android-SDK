@@ -8,6 +8,7 @@ import com.onesignal.common.modeling.ModelChangeTags
 import com.onesignal.common.services.ServiceProvider
 import com.onesignal.core.internal.application.IApplicationService
 import com.onesignal.core.internal.config.ConfigModel
+import com.onesignal.core.internal.operations.CachedLocalUser
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.preferences.IPreferencesService
 import com.onesignal.core.internal.preferences.getLegacyPlayerId
@@ -32,6 +33,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.runs
+import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.verify
 import org.json.JSONObject
@@ -157,6 +159,29 @@ private class Mocks {
             address = "existing-token"
             status = SubscriptionStatus.UNSUBSCRIBE
         }
+    }
+
+    val cachedLocalOneSignalId = "local-cached-onesignal-id"
+
+    /**
+     * A UserSwitcher over a cached user whose OneSignal ID is still local, which is what a process
+     * killed before the user was created on the server leaves on disk. IDManager is a relaxed mock
+     * here, so local ids are only recognized once isLocalId answers like the real one.
+     */
+    fun createUserSwitcherWithCachedLocalUser(pushSubscription: SubscriptionModel? = null): UserSwitcher {
+        every { mockIdManager.isLocalId(any()) } answers { firstArg<String>().startsWith("local-") }
+        val userSwitcher = createUserSwitcher()
+        identityModelStore!!.model.onesignalId = cachedLocalOneSignalId
+        if (pushSubscription != null) {
+            subscriptionModelStore!!.add(pushSubscription, ModelChangeTags.NO_PROPOGATE)
+        }
+        return userSwitcher
+    }
+
+    fun handedOverCachedLocalUser(): CachedLocalUser {
+        val handedOver = slot<CachedLocalUser>()
+        verify(exactly = 1) { mockOperationRepo.setCachedLocalUser(capture(handedOver)) }
+        return handedOver.captured
     }
 }
 
@@ -468,5 +493,198 @@ class UserSwitcherTests : FunSpec({
         // Then - should follow legacy migration path
         verify(exactly = 1) { mocks.mockPreferencesService.getLegacyPlayerId() }
         verify(exactly = 1) { mocks.mockOperationRepo.enqueue(any()) }
+    }
+
+    // SDK-5776. A process killed within about half a second of the first initialize saves the new
+    // user's identity but not the operations that create it. The next launch takes the cached-user
+    // path below, which used to enqueue nothing, so the user was never created. initUser now hands
+    // the operation repo a snapshot of such a user, taken here because this runs before any call
+    // from the app can switch to another user.
+
+    test("initUser hands a cached user with a local OneSignal ID to the operation repo") {
+        // Given
+        val mocks = Mocks()
+        val subscribedPush =
+            SubscriptionModel().apply {
+                id = mocks.testSubscriptionId
+                type = SubscriptionType.PUSH
+                optedIn = true
+                address = "push-token"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser(subscribedPush)
+        mocks.identityModelStore!!.model.externalId = mocks.testExternalId
+        every { mocks.mockPreferencesService.getLegacyUserSyncValues() } returns null
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then: the snapshot describes the user and its push subscription
+        val snapshot = mocks.handedOverCachedLocalUser()
+        snapshot.appId shouldBe mocks.appId
+        snapshot.onesignalId shouldBe mocks.cachedLocalOneSignalId
+        snapshot.externalId shouldBe mocks.testExternalId
+        snapshot.hasLegacySyncValues shouldBe false
+        val push = snapshot.pushSubscription!!
+        push.id shouldBe mocks.testSubscriptionId
+        push.type shouldBe SubscriptionType.PUSH
+        push.address shouldBe "push-token"
+        push.enabled shouldBe true
+        push.status shouldBe SubscriptionStatus.SUBSCRIBED
+
+        // and the cached-user path still enqueues nothing itself
+        verify(exactly = 0) { mocks.mockOperationRepo.enqueue(any()) }
+    }
+
+    test("initUser reports the cached push subscription the way a create-subscription would") {
+        // Given: opted out by the app, while the device-level status is still subscribed. The
+        // snapshot carries the pair a subscription operation sends, not the raw model status.
+        val mocks = Mocks()
+        val optedOutPush =
+            SubscriptionModel().apply {
+                id = mocks.testSubscriptionId
+                type = SubscriptionType.PUSH
+                optedIn = false
+                address = "push-token"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser(optedOutPush)
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        val snapshot = mocks.handedOverCachedLocalUser()
+        snapshot.externalId shouldBe null
+        val push = snapshot.pushSubscription!!
+        push.enabled shouldBe false
+        push.status shouldBe SubscriptionStatus.UNSUBSCRIBE
+        SubscriptionModelStoreListener.getSubscriptionEnabledAndStatus(optedOutPush) shouldBe Pair(push.enabled, push.status)
+    }
+
+    test("initUser hands over a snapshot without a push subscription when its model is missing") {
+        // Given: the config names a push subscription that the subscription store does not hold
+        val mocks = Mocks()
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser(pushSubscription = null)
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        val snapshot = mocks.handedOverCachedLocalUser()
+        snapshot.onesignalId shouldBe mocks.cachedLocalOneSignalId
+        snapshot.pushSubscription shouldBe null
+    }
+
+    test("initUser takes the first push model when the config has no push subscription id") {
+        // Given: an install migrated by SDK 5.2.0-beta lost the push subscription id in its config.
+        // RecoverConfigPushSubscription puts back the first push model's id, but it starts after
+        // initUser. Without the same rule here, a stuck identified user would be created without its
+        // push subscription, and the next launch finds a server id and repairs nothing.
+        val mocks = Mocks()
+        val email =
+            SubscriptionModel().apply {
+                id = "local-email-id"
+                type = SubscriptionType.EMAIL
+                optedIn = true
+                address = "user@example.com"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val push =
+            SubscriptionModel().apply {
+                id = mocks.testSubscriptionId
+                type = SubscriptionType.PUSH
+                optedIn = true
+                address = "push-token"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser()
+        mocks.subscriptionModelStore!!.add(email, ModelChangeTags.NO_PROPOGATE)
+        mocks.subscriptionModelStore!!.add(push, ModelChangeTags.NO_PROPOGATE)
+        every { mocks.mockConfigModel.pushSubscriptionId } returns null
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        val snapshot = mocks.handedOverCachedLocalUser().pushSubscription!!
+        snapshot.id shouldBe mocks.testSubscriptionId
+        snapshot.address shouldBe "push-token"
+    }
+
+    test("initUser records that v4 sync values are still on disk") {
+        // Given: the repo needs this to recognize a v4 migration that may have been cut short
+        val mocks = Mocks()
+        every { mocks.mockPreferencesService.getLegacyUserSyncValues() } returns mocks.legacyUserSyncJson
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser()
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        mocks.handedOverCachedLocalUser().hasLegacySyncValues shouldBe true
+    }
+
+    test("initUser hands over nothing for a cached user with a server OneSignal ID") {
+        // Given: the common case. The user exists on the server, so there is nothing to repair.
+        val mocks = Mocks()
+        every { mocks.mockIdManager.isLocalId(any()) } answers { firstArg<String>().startsWith("local-") }
+        val userSwitcher = mocks.createUserSwitcher()
+        mocks.identityModelStore!!.model.onesignalId = mocks.testOneSignalId
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        verify(exactly = 0) { mocks.mockOperationRepo.setCachedLocalUser(any()) }
+        verify(exactly = 0) { mocks.mockOperationRepo.enqueue(any()) }
+    }
+
+    test("initUser hands over nothing when it creates a new user") {
+        // Given: a new user has a local id too, but its create operations are enqueued right here.
+        // Only a user restored from disk can have lost them.
+        val mocks = Mocks()
+        every { mocks.mockIdManager.isLocalId(any()) } answers { firstArg<String>().startsWith("local-") }
+        every { mocks.mockIdManager.createLocalId() } returns "local-new-onesignal-id"
+        val userSwitcher = mocks.createUserSwitcher()
+        mocks.identityModelStore!!.model.remove(IdentityConstants.ONESIGNAL_ID)
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        verify(exactly = 1) { mocks.mockOperationRepo.enqueue(any<LoginUserOperation>()) }
+        verify(exactly = 0) { mocks.mockOperationRepo.setCachedLocalUser(any()) }
+    }
+
+    test("initUser hands over nothing when it is forced to create a user over a cached local one") {
+        // Given: the app id changed, so the cached user is discarded and a new one is created
+        val mocks = Mocks()
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser()
+
+        // When
+        userSwitcher.initUser(forceCreateUser = true)
+
+        // Then
+        verify(exactly = 1) { mocks.mockOperationRepo.enqueue(any<LoginUserOperation>()) }
+        verify(exactly = 0) { mocks.mockOperationRepo.setCachedLocalUser(any()) }
+    }
+
+    test("initUser does not fail when the cached push subscription cannot be read") {
+        // Given: a saved push model without optedIn, whose getter throws. initUser runs inside
+        // init, where a throw fails initialization on every launch, so the snapshot is skipped.
+        val mocks = Mocks()
+        val unreadablePush =
+            SubscriptionModel().apply {
+                id = mocks.testSubscriptionId
+                type = SubscriptionType.PUSH
+            }
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser(unreadablePush)
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        verify(exactly = 0) { mocks.mockOperationRepo.setCachedLocalUser(any()) }
     }
 })
