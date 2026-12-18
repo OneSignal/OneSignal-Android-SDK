@@ -24,7 +24,8 @@ class CachedLocalUser(
     val pushSubscription: PushSubscription?,
     /**
      * Whether v4 sync values are still on disk. With an anonymous user on a server-side push
-     * subscription id, this may be a v4 migration that was cut short.
+     * subscription id, this may be a v4 migration that was cut short. Nothing clears them, so this
+     * stays true on an install that once ran v4.
      */
     val hasLegacySyncValues: Boolean,
 ) {

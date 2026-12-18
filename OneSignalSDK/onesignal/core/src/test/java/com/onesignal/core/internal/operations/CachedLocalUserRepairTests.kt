@@ -869,7 +869,8 @@ class CachedLocalUserRepairTests : FunSpec({
     // The v4 upgrade. Its migration creates an anonymous user on the v4 player id and logs it in
     // from that subscription. A plain login-user would replace that user with a new one. A logout
     // that was cut short can leave the same state, and after another launch the two cannot be told
-    // apart, so this one is skipped.
+    // apart, so this one is skipped. Nothing clears the v4 sync values, so on an install that once
+    // ran v4 such a logout is skipped too, on every launch until the app logs in.
 
     test("an anonymous cached user on a server-side push subscription is left alone when v4 sync values exist") {
         // Given
@@ -1137,6 +1138,22 @@ class CachedLocalUserRepairTests : FunSpec({
         warnings.size shouldBe 1
         warnings.single() shouldContain IDENTIFIED_ID
         logged.forEach { it.entry shouldNotContain EXTERNAL_ID }
+    }
+
+    test("skipping a possible v4 migration logs one warning with the local id") {
+        // Given: the one state the repair leaves on a local id on purpose. On an install that once
+        // ran v4 it is skipped on every launch until the app logs in, so it has to show in logcat.
+        val snapshot = cachedUser(ANONYMOUS_ID, pushSubscription = pushSnapshot(id = "legacy-player-id"), hasLegacySyncValues = true)
+        val harness = Harness(savedOperations(), snapshot)
+
+        // When
+        val logged = logsOfThisThread { harness.operationRepo.loadSavedOperations() }
+
+        // Then
+        val warnings = logged.filter { it.level == LogLevel.WARN }.map { it.entry }
+        warnings.size shouldBe 1
+        warnings.single() shouldContain ANONYMOUS_ID
+        warnings.single() shouldContain "v4 migration"
     }
 
     test("a load that repairs nothing logs no warning") {

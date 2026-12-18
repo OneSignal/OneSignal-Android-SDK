@@ -3,6 +3,7 @@ package com.onesignal.core.internal.operations.impl
 import com.onesignal.common.IDManager
 import com.onesignal.core.internal.operations.CachedLocalUser
 import com.onesignal.core.internal.operations.Operation
+import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.operations.CreateSubscriptionOperation
@@ -71,7 +72,10 @@ internal fun OperationRepo.repairCachedLocalUser(
             released
         }
         reasonToSkip != null -> {
-            Logging.debug("OperationRepo: nothing queued can create the cached user ${user.onesignalId}. Left as is because $reasonToSkip.")
+            Logging.log(
+                reasonToSkip.logLevel,
+                "OperationRepo: nothing queued can create the cached user ${user.onesignalId}. Left as is because ${reasonToSkip.text}.",
+            )
             false
         }
         else -> {
@@ -131,20 +135,35 @@ private fun releaseSavedLogins(
     return released.isNotEmpty()
 }
 
+/** Why the create operations are not put back for an anonymous cached user, and how loudly to say so. */
+private enum class SkipReason(val text: String, val logLevel: LogLevel) {
+    /**
+     * With Identity Verification required, a logged-out install has a local anonymous user and no
+     * create operation by design, because that user cannot authenticate. Normal, so DEBUG.
+     */
+    IDENTITY_VERIFICATION("Identity Verification is required and the user is anonymous", LogLevel.DEBUG),
+
+    /**
+     * The v4 migration puts an anonymous user on the v4 player id and logs it in from that
+     * subscription. A plain login would create a new user in its place. A logout that was cut
+     * short can leave the same state, and after another launch the two cannot be told apart.
+     *
+     * Nothing clears the v4 sync values, so on an install that once ran v4 such a logout is
+     * skipped too, on every launch until the app logs in. Until then the install stays on a local
+     * id, and the device's push subscription stays with the user who logged out. WARN, so it shows.
+     */
+    POSSIBLE_V4_MIGRATION("it may be a v4 migration that was cut short", LogLevel.WARN),
+}
+
 /**
  * Why the create operations must not be put back for this user, or null when they can be.
  */
-private fun CachedLocalUser.reasonNotToAddCreateOperations(identityVerification: JwtRequirement): String? {
+private fun CachedLocalUser.reasonNotToAddCreateOperations(identityVerification: JwtRequirement): SkipReason? {
     val push = pushSubscription
     return when {
         externalId != null -> null
-        // With Identity Verification required, a logged-out install has a local anonymous user and
-        // no create operation by design, because that user cannot authenticate.
-        identityVerification == JwtRequirement.REQUIRED -> "Identity Verification is required and the user is anonymous"
-        // The v4 migration puts an anonymous user on the v4 player id and logs it in from that
-        // subscription. A plain login would create a new user in its place. A logout that was cut
-        // short can leave the same state, and after another launch the two cannot be told apart.
-        hasLegacySyncValues && push != null && !IDManager.isLocalId(push.id) -> "it may be a v4 migration that was cut short"
+        identityVerification == JwtRequirement.REQUIRED -> SkipReason.IDENTITY_VERIFICATION
+        hasLegacySyncValues && push != null && !IDManager.isLocalId(push.id) -> SkipReason.POSSIBLE_V4_MIGRATION
         else -> null
     }
 }
@@ -174,8 +193,10 @@ private fun CachedLocalUser.missingCreateSubscription(queued: List<Operation>): 
  * by its executor, and the next launch tries again.
  *
  * The queue runs the first operation that can start. If the app switched users before the load,
- * that user is already queued. It is created last this way, so it ends up with the device's push
- * subscription whatever this login sends.
+ * that user is already queued and is created after this one, so it normally ends up with the
+ * device's push subscription. A retry can change that order. While this login waits out a backoff,
+ * a later login that waits on nothing can run first, and an anonymous login still sends the push
+ * subscription when it is retried. A fresh install has the same race without the repair.
  */
 private fun OperationRepo.addAfterSavedOperations(
     user: CachedLocalUser,
