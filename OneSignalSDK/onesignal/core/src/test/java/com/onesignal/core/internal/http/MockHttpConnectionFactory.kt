@@ -82,18 +82,12 @@ internal class MockHttpConnectionFactory(
 
         @Throws(IOException::class)
         override fun getInputStream(): InputStream {
+            if (mockResponse.status >= HttpURLConnection.HTTP_BAD_REQUEST) throw IOException("Server returned HTTP response code: ${mockResponse.status}")
             val bytes = mockResponse.responseBody!!.toByteArray()
             return ByteArrayInputStream(bytes)
         }
 
-        override fun getErrorStream(): InputStream {
-            if (mockResponse.errorResponseBody == null) {
-                throw Exception("No error response body")
-            }
-
-            val bytes = mockResponse.errorResponseBody!!.toByteArray()
-            return ByteArrayInputStream(bytes)
-        }
+        override fun getErrorStream(): InputStream? = mockResponse.errorResponseBody?.let { ByteArrayInputStream(it.toByteArray()) }
     }
 
     private class NullOutputStream : OutputStream() {

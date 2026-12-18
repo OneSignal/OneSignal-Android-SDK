@@ -287,10 +287,8 @@ internal class HttpClient(
                         else -> {
                             Logging.debug("HttpClient: Got Response = ${method ?: "GET"} ${con.url} - FAILED STATUS: $httpResponse")
 
-                            var inputStream = con.errorStream
-                            if (inputStream == null) {
-                                inputStream = con.inputStream
-                            }
+                            // inputStream throws on an error status, which would lose the Retry-After.
+                            val inputStream = con.errorStream ?: runCatching { con.inputStream }.getOrNull()
 
                             var jsonResponse: String? = null
                             if (inputStream != null) {

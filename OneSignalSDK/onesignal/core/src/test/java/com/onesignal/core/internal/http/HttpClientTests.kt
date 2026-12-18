@@ -185,6 +185,20 @@ class HttpClientTests : FunSpec({
         response.retryAfterSeconds shouldBe 1234
     }
 
+    test("should parse valid Retry-After, on 429 with no response body") {
+        // Given
+        val mocks = Mocks()
+        mocks.response.status = 429
+        mocks.response.mockProps["Retry-After"] = "1234"
+
+        // When
+        val response = mocks.httpClient.post("URL", JSONObject())
+
+        // Then
+        response.statusCode shouldBe 429
+        response.retryAfterSeconds shouldBe 1234
+    }
+
     test("should parse valid Retry-After, on 500") {
         // Given
         val mocks = Mocks()

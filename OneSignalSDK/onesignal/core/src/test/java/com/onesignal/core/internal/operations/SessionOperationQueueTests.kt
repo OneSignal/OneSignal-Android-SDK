@@ -1,5 +1,7 @@
 package com.onesignal.core.internal.operations
 
+import com.onesignal.common.modeling.IModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.operations.impl.OperationModelStore
 import com.onesignal.core.internal.operations.impl.OperationRepo
 import com.onesignal.core.internal.operations.impl.SessionQueuePolicy
@@ -408,6 +410,63 @@ class SessionOperationQueueTests : FunSpec({
         val restarted = SessionQueueMocks(prefs)
         restarted.operationRepo.loadSavedOperations()
         restarted.operationRepo.hasSessionCreate("local-s1") shouldBe true
+    }
+
+    test("a dropped create is recorded before it leaves the store") {
+        // Given
+        val mocks = SessionQueueMocks()
+        mocks.respond = { ExecutionResponse(ExecutionResult.FAIL_NORETRY) }
+        mocks.operationRepo.loadSavedOperations()
+        mocks.enqueueAll(create())
+        val createDoneOnRemove = CompletableDeferred<Boolean>()
+        mocks.operationModelStore.subscribe(
+            object : IModelStoreChangeHandler<Operation> {
+                override fun onModelAdded(
+                    model: Operation,
+                    tag: String,
+                ) {}
+
+                override fun onModelUpdated(
+                    args: ModelChangedArgs,
+                    tag: String,
+                ) {}
+
+                override fun onModelRemoved(
+                    model: Operation,
+                    tag: String,
+                ) {
+                    createDoneOnRemove.complete(mocks.operationRepo.hasSessionCreate("local-s1"))
+                }
+            },
+        )
+
+        // When
+        mocks.operationRepo.start()
+
+        // Then
+        withTimeout(5_000) { createDoneOnRemove.await() } shouldBe true
+    }
+
+    test("a sessions Retry-After holds every session's operations, even through a force") {
+        // Given
+        val mocks = SessionQueueMocks()
+        mocks.respond = { op ->
+            if (mocks.executed.size == 1) {
+                ExecutionResponse(ExecutionResult.FAIL_RETRY, retryAfterSeconds = 3600)
+            } else {
+                ExecutionResponse(ExecutionResult.SUCCESS, idTranslations = mapOf((op as CreateSessionOperation).localSessionId to "server"))
+            }
+        }
+        mocks.enqueueAll(create(), create(localSessionId = "local-s2"))
+        mocks.operationRepo.start()
+        awaitExecuted(mocks, 1)
+
+        // When
+        mocks.operationRepo.forceExecuteOperations()
+        delay(500)
+
+        // Then
+        mocks.executed.size shouldBe 1
     }
 
     test("an update waits for its create and is sent with the backend session ID") {

@@ -8,6 +8,8 @@ import com.onesignal.session.internal.session.operations.CreateSessionOperation
 import com.onesignal.session.internal.session.operations.SessionStateModel
 import com.onesignal.session.internal.session.operations.UpdateSessionOperation
 
+internal val Operation.isSessionOperation get() = this is CreateSessionOperation || this is UpdateSessionOperation
+
 /**
  * Queue rules for sessions API operations in [OperationRepo]. Every function must be called while
  * holding the queue lock. Functions return the queue items they removed; the caller drops them
@@ -186,8 +188,6 @@ internal class SessionQueuePolicy(
         queue: List<OperationRepo.OperationQueueItem>,
         sessionId: String,
     ) = queue.any { (it.operation as? UpdateSessionOperation)?.let { update -> update.sessionId == sessionId && update.isEnd } == true }
-
-    private val Operation.isSessionOperation get() = this is CreateSessionOperation || this is UpdateSessionOperation
 
     private val Operation.sessionKey: String?
         get() =
