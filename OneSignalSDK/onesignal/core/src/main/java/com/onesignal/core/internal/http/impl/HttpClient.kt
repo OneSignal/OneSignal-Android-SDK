@@ -236,7 +236,9 @@ internal class HttpClient(
                     val retryLimit = retryLimitFromResponse(con)
                     val retryAfterMs = min(TimeUnit.SECONDS.toMillis((retryAfter ?: 0).toLong()), _configModelStore.model.maxRetryAfter)
                     val newDelayUntil = _time.elapsedRealtimeMillis + retryAfterMs
-                    if (newDelayUntil > delayNewRequestsUntil) delayNewRequestsUntil = newDelayUntil
+                    if (headers?.retryAfterHoldsAllRequests != false && newDelayUntil > delayNewRequestsUntil) {
+                        delayNewRequestsUntil = newDelayUntil
+                    }
 
                     when (httpResponse) {
                         HttpURLConnection.HTTP_NOT_MODIFIED -> {
@@ -285,10 +287,8 @@ internal class HttpClient(
                         else -> {
                             Logging.debug("HttpClient: Got Response = ${method ?: "GET"} ${con.url} - FAILED STATUS: $httpResponse")
 
-                            var inputStream = con.errorStream
-                            if (inputStream == null) {
-                                inputStream = con.inputStream
-                            }
+                            // inputStream throws on an error status, which would lose the Retry-After.
+                            val inputStream = con.errorStream ?: runCatching { con.inputStream }.getOrNull()
 
                             var jsonResponse: String? = null
                             if (inputStream != null) {

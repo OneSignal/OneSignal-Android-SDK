@@ -27,4 +27,9 @@ data class OptionalHeaders(
      * Null sends no header.
      */
     val apiMethod: String? = null,
+    /**
+     * False when the caller retries on its own, so a Retry-After on this response doesn't hold the
+     * SDK's other requests.
+     */
+    val retryAfterHoldsAllRequests: Boolean = true,
 )

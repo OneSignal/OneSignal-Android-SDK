@@ -58,8 +58,8 @@ internal class OperationRepo(
         val bucket: Int,
         var retries: Int = 0,
     ) {
-        // On ITime.elapsedRealtimeMillis. A force may end it early: HttpClient still holds the
-        // request until any Retry-After passes.
+        // On ITime.elapsedRealtimeMillis. A force may end it early: a Retry-After is still held
+        // by HttpClient, or by sessionsRetryAfterUntil for sessions operations.
         var retryAt: Long = 0
 
         val waiters = mutableListOf<WaiterWithValue<OperationWaitResult>>()
@@ -125,6 +125,10 @@ internal class OperationRepo(
     // Guarded by queue. Set by a force that lands while ops are out of the queue executing.
     private var forcedDuringExecute = false
 
+    // Guarded by queue. Sessions requests skip HttpClient's app-wide Retry-After, so the queue holds
+    // them all until it passes. Unlike retryAt, a force doesn't end it.
+    private var sessionsRetryAfterUntil = 0L
+
     // When true, processQueueForever may start HTTP while the app is backgrounded because
     // SyncJobService is holding the process via backgroundRun().
     private val backgroundExecutionHold = AtomicBoolean(false)
@@ -188,7 +192,7 @@ internal class OperationRepo(
                 if (findStartingOp(now, null, newCodePathsRun, ivBehaviorActive) != null) {
                     0L
                 } else {
-                    queue.map { it.retryAt }.filter { it > now }.minOrNull()?.minus(now)
+                    nextWakeAt(now)?.minus(now)
                 }
             }
         }
@@ -740,7 +744,7 @@ internal class OperationRepo(
                 ExecutionResult.FAIL_RETRY -> {
                     Logging.info("Operation execution failed, retrying: $operations")
                     // Re-queue at the front with a wait on these records only. Other records keep
-                    // going, though HttpClient still holds every request during a Retry-After.
+                    // going, though a Retry-After holds every request, or every sessions request.
                     val now = _time.elapsedRealtimeMillis
                     val config = _configModelStore.model
                     val retryAfterMs = min(TimeUnit.SECONDS.toMillis((response.retryAfterSeconds ?: 0).toLong()), config.maxRetryAfter)
@@ -752,6 +756,9 @@ internal class OperationRepo(
                     synchronized(queue) {
                         // A force that arrived mid-request would otherwise be lost to the new backoff.
                         val delayMs = if (forcedDuringExecute) 0L else max(backoffMs, retryAfterMs)
+                        if (retryAfterMs > 0 && startingOp.operation.isSessionOperation) {
+                            sessionsRetryAfterUntil = max(sessionsRetryAfterUntil, now + retryAfterMs)
+                        }
                         Logging.debug("OperationRepo: retry #$retries of $operations in $delayMs ms (backoff: $backoffMs ms, Retry-After: $retryAfterMs ms)")
                         ops.reversed().forEach {
                             it.retryAt = if (delayMs > 0) now + delayMs else 0
@@ -817,9 +824,10 @@ internal class OperationRepo(
         ops: List<OperationQueueItem>,
         response: ExecutionResponse? = null,
     ) {
+        // Record a dropped create before removing it from the store, so a kill in between can't resend it.
+        val orphans = synchronized(queue) { ops.flatMap { sessionQueuePolicy.onDropped(queue, it.operation) } }
         ops.forEach { _operationModelStore.remove(it.operation.id) }
         ops.forEach { it.wakeWaiters(response.toWaitResult(false)) }
-        val orphans = synchronized(queue) { ops.flatMap { sessionQueuePolicy.onDropped(queue, it.operation) } }
         if (orphans.isNotEmpty()) dropAndWake(orphans)
     }
 
@@ -886,7 +894,9 @@ internal class OperationRepo(
     ): OperationQueueItem? {
         // An op must not overtake an earlier op on the same record that is waiting to retry.
         val waitingRecords = mutableSetOf<String>()
+        val sessionsHeld = sessionsRetryAfterUntil > now
         return queue.firstOrNull {
+            if (sessionsHeld && it.operation.isSessionOperation) return@firstOrNull false
             if (it.retryAt > now) {
                 waitingRecords.add(it.operation.applyToRecordId)
                 return@firstOrNull false
@@ -957,8 +967,14 @@ internal class OperationRepo(
     private fun msUntilNextRetry(): Long? {
         val now = _time.elapsedRealtimeMillis
         return synchronized(queue) {
-            queue.map { it.retryAt }.filter { it > now }.minOrNull()?.let { it - now }
+            nextWakeAt(now)?.let { it - now }
         }
+    }
+
+    /** When the next held op may run, or null if none is held. THIS SHOULD BE CALLED WHILE THE QUEUE IS SYNCHRONIZED!! */
+    private fun nextWakeAt(now: Long): Long? {
+        val sessionsHold = sessionsRetryAfterUntil.takeIf { it > now && queue.any { item -> item.operation.isSessionOperation } }
+        return (queue.map { it.retryAt } + listOfNotNull(sessionsHold)).filter { it > now }.minOrNull()
     }
 
     /**
@@ -967,11 +983,11 @@ internal class OperationRepo(
      *       so always ensure this is call off the main thread.
      */
     override fun hasSessionCreate(localSessionId: String): Boolean =
-        initialized.isCompleted &&
-            synchronized(queue) {
-                sessionQueuePolicy.hasServerSession(localSessionId) ||
-                    _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId }
-            }
+        synchronized(queue) {
+            // Session state loads with its store, so a sent or dropped create is known before saved operations load.
+            sessionQueuePolicy.isCreateDone(localSessionId) ||
+                (initialized.isCompleted && _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId })
+        }
 
     internal fun loadSavedOperations() {
         _operationModelStore.loadOperations()

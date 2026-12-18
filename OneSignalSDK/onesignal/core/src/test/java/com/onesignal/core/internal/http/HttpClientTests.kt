@@ -185,6 +185,20 @@ class HttpClientTests : FunSpec({
         response.retryAfterSeconds shouldBe 1234
     }
 
+    test("should parse valid Retry-After, on 429 with no response body") {
+        // Given
+        val mocks = Mocks()
+        mocks.response.status = 429
+        mocks.response.mockProps["Retry-After"] = "1234"
+
+        // When
+        val response = mocks.httpClient.post("URL", JSONObject())
+
+        // Then
+        response.statusCode shouldBe 429
+        response.retryAfterSeconds shouldBe 1234
+    }
+
     test("should parse valid Retry-After, on 500") {
         // Given
         val mocks = Mocks()
@@ -298,6 +312,34 @@ class HttpClientTests : FunSpec({
         // Then
         response2 shouldBe null
         response3?.statusCode shouldBe 200
+    }
+
+    test("a Retry-After on a request that opts out doesn't delay the next request") {
+        // Given
+        val mocks = Mocks()
+
+        val mockRetryAfterResponse = MockHttpConnectionFactory.MockResponse()
+        mockRetryAfterResponse.status = 429
+        mockRetryAfterResponse.mockProps["Retry-After"] = "3600"
+        mockRetryAfterResponse.errorResponseBody = "{}"
+
+        val mockSuccessfulResponse = MockHttpConnectionFactory.MockResponse()
+        mockSuccessfulResponse.status = 200
+        mockSuccessfulResponse.responseBody = "{}"
+
+        // When
+        mocks.factory.mockResponse = mockRetryAfterResponse
+        val first = mocks.httpClient.post("URL", JSONObject(), OptionalHeaders(retryAfterHoldsAllRequests = false))
+
+        mocks.factory.mockResponse = mockSuccessfulResponse
+        val second =
+            withTimeoutOrNull(1_000) {
+                mocks.httpClient.post("URL", JSONObject())
+            }
+
+        // Then
+        first.retryAfterSeconds shouldBe 3600
+        second?.statusCode shouldBe 200
     }
 
     test("the Retry-After delay is capped by maxRetryAfter") {

@@ -3,6 +3,7 @@ package com.onesignal.session.internal.session.backend.impl
 import com.onesignal.common.DateUtils
 import com.onesignal.common.exceptions.BackendException
 import com.onesignal.core.internal.http.IHttpClient
+import com.onesignal.core.internal.http.impl.OptionalHeaders
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.session.internal.session.backend.CreateSessionRequest
 import com.onesignal.session.internal.session.backend.ISessionsBackendService
@@ -27,7 +28,7 @@ internal class SessionsBackendService(
                 .put("idempotency_key", request.idempotencyKey)
         request.directAttributionId?.let { body.put("direct_attribution_id", it) }
 
-        val response = httpClient.post("apps/$appId/sessions", body)
+        val response = httpClient.post("apps/$appId/sessions", body, SESSIONS_HEADERS)
         if (!response.isSuccess) {
             throw BackendException(response.statusCode, response.payload, response.retryAfterSeconds)
         }
@@ -48,7 +49,7 @@ internal class SessionsBackendService(
                 .put("idempotency_key", request.idempotencyKey)
         request.endTime?.let { body.put("end_time", toIso8601(it)) }
 
-        val response = httpClient.patch("apps/$appId/sessions/$sessionId", body)
+        val response = httpClient.patch("apps/$appId/sessions/$sessionId", body, SESSIONS_HEADERS)
         if (!response.isSuccess) {
             throw BackendException(response.statusCode, response.payload, response.retryAfterSeconds)
         }
@@ -67,5 +68,8 @@ internal class SessionsBackendService(
 
     private companion object {
         const val MILLIS_PER_SECOND = 1000L
+
+        // Session operations retry often and wait out their own Retry-After in the operation queue.
+        val SESSIONS_HEADERS = OptionalHeaders(retryAfterHoldsAllRequests = false)
     }
 }

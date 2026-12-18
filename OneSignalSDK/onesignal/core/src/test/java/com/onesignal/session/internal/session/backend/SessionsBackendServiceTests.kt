@@ -38,7 +38,7 @@ class SessionsBackendServiceTests : FunSpec({
     test("create session posts the request body") {
         // Given
         val http = mockk<IHttpClient>()
-        coEvery { http.post(any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
+        coEvery { http.post(any(), any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
         val service = SessionsBackendService(http)
 
         // When
@@ -56,6 +56,7 @@ class SessionsBackendServiceTests : FunSpec({
                     it.getString("idempotency_key") shouldBe "create-key"
                     it.has("direct_attribution_id") shouldBe false
                 },
+                any(),
             )
         }
     }
@@ -63,7 +64,7 @@ class SessionsBackendServiceTests : FunSpec({
     test("create session includes direct attribution when set") {
         // Given
         val http = mockk<IHttpClient>()
-        coEvery { http.post(any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
+        coEvery { http.post(any(), any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
         val service = SessionsBackendService(http)
 
         // When
@@ -74,6 +75,7 @@ class SessionsBackendServiceTests : FunSpec({
             http.post(
                 "apps/appId/sessions",
                 withArg { it.getString("direct_attribution_id") shouldBe "notificationId" },
+                any(),
             )
         }
     }
@@ -81,7 +83,7 @@ class SessionsBackendServiceTests : FunSpec({
     test("create session returns the session ID from a 202") {
         // Given
         val http = mockk<IHttpClient>()
-        coEvery { http.post(any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
+        coEvery { http.post(any(), any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
         val service = SessionsBackendService(http)
 
         // When
@@ -105,7 +107,7 @@ class SessionsBackendServiceTests : FunSpec({
         ).forEach { payload ->
             // Given
             val http = mockk<IHttpClient>()
-            coEvery { http.post(any(), any()) } returns HttpResponse(202, payload)
+            coEvery { http.post(any(), any(), any()) } returns HttpResponse(202, payload)
             val service = SessionsBackendService(http)
 
             // When
@@ -119,7 +121,7 @@ class SessionsBackendServiceTests : FunSpec({
     test("update session patches the request body") {
         // Given
         val http = mockk<IHttpClient>()
-        coEvery { http.patch(any(), any()) } returns HttpResponse(202, null)
+        coEvery { http.patch(any(), any(), any()) } returns HttpResponse(202, null)
         val service = SessionsBackendService(http)
 
         // When
@@ -136,6 +138,7 @@ class SessionsBackendServiceTests : FunSpec({
                     it.getString("idempotency_key") shouldBe "update-key"
                     it.has("end_time") shouldBe false
                 },
+                any(),
             )
         }
     }
@@ -143,7 +146,7 @@ class SessionsBackendServiceTests : FunSpec({
     test("update session includes end time when set") {
         // Given
         val http = mockk<IHttpClient>()
-        coEvery { http.patch(any(), any()) } returns HttpResponse(202, null)
+        coEvery { http.patch(any(), any(), any()) } returns HttpResponse(202, null)
         val service = SessionsBackendService(http)
 
         // When
@@ -154,16 +157,33 @@ class SessionsBackendServiceTests : FunSpec({
             http.patch(
                 "apps/appId/sessions/server-id",
                 withArg { it.getString("end_time") shouldBe "2023-11-14T22:14:02.000Z" },
+                any(),
             )
         }
+    }
+
+    test("a Retry-After on a sessions request doesn't hold the SDK's other requests") {
+        // Given
+        val http = mockk<IHttpClient>()
+        coEvery { http.post(any(), any(), any()) } returns HttpResponse(202, """{"data":{"session_id":"server-id"}}""")
+        coEvery { http.patch(any(), any(), any()) } returns HttpResponse(202, null)
+        val service = SessionsBackendService(http)
+
+        // When
+        service.createSession("appId", createRequest)
+        service.updateSession("appId", "server-id", updateRequest)
+
+        // Then
+        coVerify { http.post(any(), any(), withArg { it.retryAfterHoldsAllRequests shouldBe false }) }
+        coVerify { http.patch(any(), any(), withArg { it.retryAfterHoldsAllRequests shouldBe false }) }
     }
 
     test("failures throw BackendException with the status code and Retry-After") {
         listOf(-1, 0, 400, 404, 422, 429, 503).forEach { statusCode ->
             // Given
             val http = mockk<IHttpClient>()
-            coEvery { http.post(any(), any()) } returns HttpResponse(statusCode, "error", retryAfterSeconds = 30)
-            coEvery { http.patch(any(), any()) } returns HttpResponse(statusCode, "error", retryAfterSeconds = 30)
+            coEvery { http.post(any(), any(), any()) } returns HttpResponse(statusCode, "error", retryAfterSeconds = 30)
+            coEvery { http.patch(any(), any(), any()) } returns HttpResponse(statusCode, "error", retryAfterSeconds = 30)
             val service = SessionsBackendService(http)
 
             // When
