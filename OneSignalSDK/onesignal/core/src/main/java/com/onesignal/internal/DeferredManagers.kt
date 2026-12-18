@@ -65,7 +65,7 @@ internal open class DeferredManager<T : Any>(
         call: (T) -> Unit,
     ) = forwardOrQueue(member, call) {
         if (unique && pending.any { it.member == member && it.target === target }) {
-            QueueAction.QUEUED
+            QueueAction.NONE
         } else if (pending.size < MAX_PENDING) {
             pending.add(Pending(member, target, call))
             QueueAction.QUEUED

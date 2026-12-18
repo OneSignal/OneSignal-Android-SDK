@@ -13,7 +13,8 @@ package com.onesignal
  * Also fired when a user's requests are waiting on a JWT and none is stored,
  * such as after a login without one. Each user is asked once until a JWT is
  * supplied for them. A listener added later is told about every user still
- * waiting on one.
+ * waiting on one. Adding a listener that is already subscribed keeps one
+ * subscription and tells it about those users again.
  */
 fun interface IUserJwtInvalidatedListener {
     /**

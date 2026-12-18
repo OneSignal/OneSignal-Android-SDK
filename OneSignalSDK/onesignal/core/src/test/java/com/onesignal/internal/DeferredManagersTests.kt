@@ -546,6 +546,7 @@ class DeferredManagersTests : FunSpec({
 
         deferred.add(listener)
         deferred.add(listener)
+        source.queued shouldBe listOf("addUserJwtInvalidatedListener")
         deferred.remove(listener)
 
         deferred.replay(store)
