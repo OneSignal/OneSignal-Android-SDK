@@ -413,6 +413,30 @@ class JwtTokenStoreTests : FunSpec({
         calls shouldBe listOf("alice", "bob")
     }
 
+    test("adding the same listener again registers it once and replays unanswered asks") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        val listener = com.onesignal.IUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+        store.addUserJwtInvalidatedListener(listener)
+        store.askForToken("alice")
+        deliveries.runAll()
+        calls shouldBe listOf("alice")
+
+        store.addUserJwtInvalidatedListener(listener)
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice")
+
+        store.askForToken("bob")
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice", "bob")
+
+        store.removeUserJwtInvalidatedListener(listener)
+        store.invalidateJwt("chris")
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice", "bob")
+    }
+
     test("removeUserJwtInvalidatedListener stops further notifications") {
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "token")

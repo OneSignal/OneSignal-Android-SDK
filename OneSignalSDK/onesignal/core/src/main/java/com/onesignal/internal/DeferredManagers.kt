@@ -56,12 +56,17 @@ internal open class DeferredManager<T : Any>(
     /** The real manager if the gate is ready, else the one already replayed into, else null. Silent. */
     protected fun resolved(): T? = source.peek() ?: synchronized(pending) { replayedTo }
 
+    // With [unique], a repeat of an add still queued is not queued again, so one removal cancels it,
+    // as it would once the real manager (which holds each target once) is reached.
     protected fun registerOrQueue(
         member: String,
         target: Any,
+        unique: Boolean = false,
         call: (T) -> Unit,
     ) = forwardOrQueue(member, call) {
-        if (pending.size < MAX_PENDING) {
+        if (unique && pending.any { it.member == member && it.target === target }) {
+            QueueAction.NONE
+        } else if (pending.size < MAX_PENDING) {
             pending.add(Pending(member, target, call))
             QueueAction.QUEUED
         } else {
@@ -374,7 +379,9 @@ internal class DeferredJwtListeners(
     source: ManagerSource<JwtTokenStore>,
 ) : DeferredManager<JwtTokenStore>(source) {
     fun add(listener: IUserJwtInvalidatedListener) =
-        registerOrQueue("addUserJwtInvalidatedListener", listener) { it.addUserJwtInvalidatedListener(listener) }
+        registerOrQueue("addUserJwtInvalidatedListener", listener, unique = true) {
+            it.addUserJwtInvalidatedListener(listener)
+        }
 
     fun remove(listener: IUserJwtInvalidatedListener) =
         unregisterOrCancel("removeUserJwtInvalidatedListener", "addUserJwtInvalidatedListener", listener) {
