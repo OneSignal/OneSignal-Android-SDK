@@ -576,6 +576,42 @@ class UserSwitcherTests : FunSpec({
         snapshot.pushSubscription shouldBe null
     }
 
+    test("initUser takes the first push model when the config has no push subscription id") {
+        // Given: an install migrated by SDK 5.2.0-beta lost the push subscription id in its config.
+        // RecoverConfigPushSubscription puts back the first push model's id, but it starts after
+        // initUser. Without the same rule here, a stuck identified user would be created without its
+        // push subscription, and the next launch finds a server id and repairs nothing.
+        val mocks = Mocks()
+        val email =
+            SubscriptionModel().apply {
+                id = "local-email-id"
+                type = SubscriptionType.EMAIL
+                optedIn = true
+                address = "user@example.com"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val push =
+            SubscriptionModel().apply {
+                id = mocks.testSubscriptionId
+                type = SubscriptionType.PUSH
+                optedIn = true
+                address = "push-token"
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        val userSwitcher = mocks.createUserSwitcherWithCachedLocalUser()
+        mocks.subscriptionModelStore!!.add(email, ModelChangeTags.NO_PROPOGATE)
+        mocks.subscriptionModelStore!!.add(push, ModelChangeTags.NO_PROPOGATE)
+        every { mocks.mockConfigModel.pushSubscriptionId } returns null
+
+        // When
+        userSwitcher.initUser(forceCreateUser = false)
+
+        // Then
+        val snapshot = mocks.handedOverCachedLocalUser().pushSubscription!!
+        snapshot.id shouldBe mocks.testSubscriptionId
+        snapshot.address shouldBe "push-token"
+    }
+
     test("initUser records that v4 sync values are still on disk") {
         // Given: the repo needs this to recognize a v4 migration that may have been cut short
         val mocks = Mocks()

@@ -152,7 +152,7 @@ class UserSwitcher(
         try {
             val identity = identityModelStore.model
             if (idManager.isLocalId(identity.onesignalId)) {
-                val push = subscriptionModelStore.list().firstOrNull { it.id == configModel.pushSubscriptionId }
+                val push = cachedPushSubscription()
                 CachedLocalUser(
                     appId = configModel.appId,
                     onesignalId = identity.onesignalId,
@@ -167,6 +167,17 @@ class UserSwitcher(
             Logging.warn("initWithContext: could not read the cached user, so it will not be checked for missing create operations", e)
             null
         }
+
+    /**
+     * The device's push subscription model. A migration from SDK 5.2.0-beta could leave the config
+     * without its id. RecoverConfigPushSubscription then takes the first push model, but it starts
+     * after initUser, so the same rule applies here.
+     */
+    private fun cachedPushSubscription(): SubscriptionModel? {
+        val models = subscriptionModelStore.list()
+        val id = configModel.pushSubscriptionId ?: return models.firstOrNull { it.type == SubscriptionType.PUSH }
+        return models.firstOrNull { it.id == id }
+    }
 
     private fun pushSubscriptionSnapshot(model: SubscriptionModel): CachedLocalUser.PushSubscription {
         val (enabled, status) = SubscriptionModelStoreListener.getSubscriptionEnabledAndStatus(model)
