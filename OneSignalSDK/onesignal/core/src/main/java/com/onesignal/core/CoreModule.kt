@@ -138,8 +138,8 @@ internal class CoreModule : IModule {
         registerMisconfiguredFallbacks(builder)
     }
 
-    // Register dummy services in the event they are not configured. These dummy services
-    // will throw an error message if the associated functionality is attempted to be used.
+    // Register dummy services in the event they are not configured. The notifications and
+    // location stubs throw when used; the in-app messages stub logs a warning and ignores calls.
     private fun registerMisconfiguredFallbacks(builder: ServiceBuilder) {
         builder.register<MisconfiguredNotificationsManager>().provides<INotificationsManager>()
         builder.register<MisconfiguredIAMManager>().provides<IInAppMessagesManager>()
