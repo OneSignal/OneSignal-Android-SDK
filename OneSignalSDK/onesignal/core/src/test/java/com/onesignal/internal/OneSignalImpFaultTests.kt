@@ -207,8 +207,8 @@ class OneSignalImpFaultTests : FunSpec({
     }
 
     test("held settings survive a failed init and are applied to the real manager when the retry succeeds") {
-        // Core tests ship the Misconfigured managers, whose setters throw; that throw is the proof the
-        // held value reached the real setter, and the replay must survive it.
+        // Core tests ship the Misconfigured managers. The location setter throws, proving the held value
+        // reached the real setter and the replay survives it; the IAM setter is a silent no-op.
         // A previous test can flush its app id back into the shared file after afterAny clears it.
         val base = getApplicationContext<Context>()
         val storeName = "onesignal-fault-held-settings"
@@ -240,15 +240,15 @@ class OneSignalImpFaultTests : FunSpec({
         } finally {
             Logging.removeListener(listener)
         }
-        logs.count { it.contains("Replaying 'paused' threw") } shouldBe 1
+        logs.count { it.contains("Replaying 'paused' threw") } shouldBe 0
         logs.count { it.contains("Replaying 'isShared' threw") } shouldBe 1
     }
 
     test("a replayed registration that throws does not fail init or lose the other registrations") {
         val context = getApplicationContext<Context>()
         val os = quietOneSignal()
-        // Misconfigured IAM throws on addClickListener; the JWT listener replayed after it must still land.
-        os.inAppMessages.addClickListener(mockkClass(com.onesignal.inAppMessages.IInAppMessageClickListener::class, relaxed = true))
+        // Misconfigured notifications throws on addClickListener; the JWT listener replayed after it must still land.
+        os.notifications.addClickListener(mockkClass(com.onesignal.notifications.INotificationClickListener::class, relaxed = true))
         val fired = CountDownLatch(1)
         os.addUserJwtInvalidatedListener { fired.countDown() }
 

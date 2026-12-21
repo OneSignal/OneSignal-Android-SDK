@@ -195,7 +195,7 @@ class SDKInitTests : FunSpec({
         val os = OneSignalImp()
         os.user.addObserver(mockk(relaxed = true))
         // Core-only test: the in-app messages module is absent, so replaying this throws and must not break init.
-        os.inAppMessages.addClickListener(mockk(relaxed = true))
+        os.notifications.addClickListener(mockk(relaxed = true))
 
         os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
         waitForInitialization(os)
@@ -241,11 +241,11 @@ class SDKInitTests : FunSpec({
     test("pre-init registrations are replayed before init reports success") {
         val os = OneSignalImp()
         var stateAtReplay: InitState? = null
-        // The in-app messages module is absent here, so its replayed call logs synchronously on the init thread.
+        // The notifications module is absent here, so its replayed call throws and logs synchronously on the init thread.
         val listener = ILogListener { if (it.entry.contains("Replaying 'addClickListener'")) stateAtReplay = os.gate.state }
         Logging.addListener(listener)
         try {
-            os.inAppMessages.addClickListener(mockk(relaxed = true))
+            os.notifications.addClickListener(mockk(relaxed = true))
             os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")
             waitForInitialization(os)
         } finally {
