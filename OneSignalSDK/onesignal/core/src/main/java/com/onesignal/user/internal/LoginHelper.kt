@@ -4,6 +4,7 @@ import com.onesignal.LoginData
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.common.IDManager
 import com.onesignal.common.PIIHasher
+import com.onesignal.common.hasNullByte
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.LoginWaitMetadata
@@ -38,6 +39,22 @@ internal class LoginHelper(
         val onesignalId: String,
     )
 
+    // A login that switches users always queues work, so with no token the app can be asked again.
+    private fun storeLoginJwt(
+        externalId: String,
+        jwt: String?,
+    ) {
+        if (jwt != null) jwtTokenStore.putJwt(externalId, jwt) else jwtTokenStore.clearAsk(externalId)
+    }
+
+    private fun usableLoginJwt(jwt: String?): String? {
+        val usable = jwt?.takeUnless { it.isEmpty() || hasNullByte(it) }
+        if (jwt != null && usable == null) {
+            Logging.warn("login: ignoring jwtBearerToken that is empty or contains a null byte")
+        }
+        return usable
+    }
+
     /**
      * Switch local identity under the login lock. Null [LoginSwitchResult.context] means do not enqueue.
      */
@@ -46,7 +63,7 @@ internal class LoginHelper(
         jwtBearerToken: String? = null,
         profile: OneSignalUserProfile? = null,
     ): LoginSwitchResult {
-        val jwt = jwtBearerToken?.ifEmpty { null }
+        val jwt = usableLoginJwt(jwtBearerToken)
         synchronized(lock) {
             val currentExternalId = identityModelStore.model.externalId
             val currentOneSignalId = identityModelStore.model.onesignalId
@@ -54,7 +71,8 @@ internal class LoginHelper(
             if (currentExternalId == externalId) {
                 // Same-user refresh path (e.g. login(sameId, freshJwt) after a 401). Store the
                 // fresh token and wake the queue so any ops deferred by `hasValidJwtIfRequired`
-                // dispatch immediately — symmetric with `updateUserJwt`. putJwt no-ops on null.
+                // dispatch immediately — symmetric with `updateUserJwt`. Without a token the ask
+                // stays: this login may queue nothing, so nothing would ask again.
                 if (jwt != null) {
                     jwtTokenStore.putJwt(externalId, jwt)
                     operationRepo.forceExecuteOperations()
@@ -71,8 +89,7 @@ internal class LoginHelper(
 
             // Store the JWT before the LoginUserOperation enqueues so that when the op
             // dispatches, the JWT lookup in `hasValidJwtIfRequired` already succeeds.
-            // putJwt no-ops on null.
-            jwtTokenStore.putJwt(externalId, jwt)
+            storeLoginJwt(externalId, jwt)
             userSwitcher.createAndSwitchToNewUser { identityModel, _ ->
                 identityModel.externalId = externalId
             }

@@ -10,7 +10,6 @@ import com.onesignal.OneSignalError
 import com.onesignal.OneSignalResult
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.common.AndroidUtils
-import com.onesignal.common.AppContext
 import com.onesignal.common.DeviceUtils
 import com.onesignal.common.OneSignalUtils
 import com.onesignal.common.isMissing
@@ -51,36 +50,28 @@ import com.onesignal.user.internal.LogoutHelper
 import com.onesignal.user.internal.UserSwitcher
 import com.onesignal.user.internal.applyResolvedAppId
 import com.onesignal.user.internal.identity.IdentityModelStore
+import com.onesignal.user.internal.isUsableAppId
 import com.onesignal.user.internal.jwt.JwtTokenStore
 import com.onesignal.user.internal.properties.PropertiesModelStore
-import com.onesignal.user.internal.resolveAppId
+import com.onesignal.user.internal.resolveAppIdV2
 import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 internal class OneSignalImp : IOneSignal,
     IServiceProvider {
-    // Reset every time the synchronized(initLock) block flips state to IN_PROGRESS so that
-    // a retry-after-FAILED gets a fresh latch instead of an already-completed one. Mutated only
-    // under initLock; reads outside that lock must local-capture before suspending on it.
-    @Volatile
-    private var suspendCompletion = CompletableDeferred<Unit>()
-
-    @Volatile
-    private var initState: InitState = InitState.NOT_STARTED
-
-    // Save the exception pointing to the caller that triggered init, not the async worker thread.
-    private var initFailureException: Exception? = null
+    internal val gate = InitGate()
 
     private var observabilityManager: IObservabilityLifecycleManager? = null
 
     override val sdkVersion: String = OneSignalUtils.sdkVersion
 
     override val isInitialized: Boolean
-        get() = initState == InitState.SUCCESS
+        get() = gate.isSuccess
 
     override var consentRequired: Boolean
         get() =
@@ -127,25 +118,56 @@ internal class OneSignalImp : IOneSignal,
     // we hardcode the DebugManager implementation so it can be used prior to calling `initWithContext`
     override val debug: IDebugManager = DebugManager()
 
+    private val sessionSource = GatedSource(SdkOperation.SESSION, ISessionManager::class.java)
+    private val notificationsSource = GatedSource(SdkOperation.NOTIFICATIONS, INotificationsManager::class.java)
+    private val locationSource = GatedSource(SdkOperation.LOCATION, ILocationManager::class.java)
+    private val inAppMessagesSource = GatedSource(SdkOperation.IN_APP_MESSAGES, IInAppMessagesManager::class.java)
+    private val userSource = GatedSource(SdkOperation.USER, IUserManager::class.java)
+
+    private val deferredSession = DeferredSessionManager(sessionSource)
+    private val deferredNotifications = DeferredNotificationsManager(notificationsSource)
+    private val deferredLocation = DeferredLocationManager(locationSource)
+    private val deferredInAppMessages = DeferredInAppMessagesManager(inAppMessagesSource)
+    private val deferredUser = DeferredUserManager(userSource)
+    private val deferredJwtListeners = DeferredJwtListeners(GatedSource(SdkOperation.JWT_LISTENERS, JwtTokenStore::class.java))
+
     override val session: ISessionManager
-        get() =
-            waitAndReturn { services.getService() }
+        get() = sessionSource.peek() ?: deferredSession
 
     override val notifications: INotificationsManager
-        get() =
-            waitAndReturn { services.getService() }
+        get() = notificationsSource.peek() ?: deferredNotifications
 
     override val location: ILocationManager
-        get() =
-            waitAndReturn { services.getService() }
+        get() = locationSource.peek() ?: deferredLocation
 
     override val inAppMessages: IInAppMessagesManager
-        get() =
-            waitAndReturn { services.getService() }
+        get() = inAppMessagesSource.peek() ?: deferredInAppMessages
 
     override val user: IUserManager
-        get() =
-            waitAndReturn { services.getService() }
+        get() = userSource.peek() ?: deferredUser
+
+    private inner class GatedSource<T : Any>(
+        private val operation: SdkOperation,
+        private val type: Class<T>,
+    ) : ManagerSource<T> {
+        override fun get(member: String): T? = if (gate.isReady(operation, member)) services.getService(type) else null
+
+        override fun peek(): T? = if (gate.isReady(operation, log = false)) services.getService(type) else null
+
+        override suspend fun await(member: String): T? = if (gate.awaitReady(operation, member)) services.getService(type) else null
+
+        override fun logQueued(member: String) = gate.logQueued(operation, member)
+
+        suspend fun awaitQuietly(): T? = if (gate.awaitReady(operation, log = false)) services.getService(type) else null
+    }
+
+    private fun replayDeferredCalls() {
+        deferredUser.replay(services.getService())
+        deferredNotifications.replay(services.getService())
+        deferredInAppMessages.replay(services.getService())
+        deferredLocation.replay(services.getService())
+        deferredJwtListeners.replay(services.getService())
+    }
 
     // Services required by this class
     // WARNING: OperationRepo depends on OperationModelStore which in-turn depends
@@ -184,14 +206,8 @@ internal class OneSignalImp : IOneSignal,
                 }
             }.build()
 
-    // Off-main work routes through OneSignal's centralized dispatcher pool rather than ad-hoc
-    // threads / Dispatchers.IO.
-    //
-    // Resolved per-access (get()) rather than captured once: an eager `val` would construct the
-    // lazy `pools.IO` dispatcher during OneSignalImp construction on the main thread (before
-    // prewarm() runs), and would pin this instance to one pool generation -- so after
-    // resetForTest() swaps `pools` and shutdownNow()'s the old executor, a reused instance would
-    // dispatch onto a dead pool. The getter always reads the current generation's warm dispatcher.
+    // Read per access: an eager val would build the IO pool on main before prewarm() and keep
+    // pointing at a dead pool after resetForTest() swaps generations.
     private val ioDispatcher: CoroutineDispatcher get() = OneSignalDispatchers.IO
 
     // get the current config model, if there is one
@@ -204,6 +220,8 @@ internal class OneSignalImp : IOneSignal,
 
     @Volatile
     private var _consentGiven: Boolean? = null
+
+    @Volatile
     private var _disableGMSMissingPrompt: Boolean? = null
 
     // Guards the pre-init fields above and [configApplied], so a setter racing updateConfig is never lost.
@@ -211,7 +229,10 @@ internal class OneSignalImp : IOneSignal,
 
     @Volatile
     private var configApplied = false
-    private val initLock: Any = Any()
+
+    // Set once services are bootstrapped; a retry after FAILED must not subscribe listeners twice.
+    private var startupService: StartupService? = null
+    private val bootstrapper = StartupService(services)
     private val loginLogoutLock: Any = Any()
     private val applicationServiceLock: Any = Any()
 
@@ -258,22 +279,22 @@ internal class OneSignalImp : IOneSignal,
     }
 
     private fun initEssentials(context: Context) {
-        // Before the logger: its first log can build FeatureManager, whose startup flags need a context.
-        AppContext.note(context)
         // LoggerLifecycleManager comes up early so crash handling and remote logging can capture
         // anything that happens during the rest of init. FeatureManager is wired in via a
         // lazy supplier — `enabledFeatureFlags` is read per-event, so resolving the manager
         // can be deferred until services have bootstrapped.
         val featureManagerProvider = { services.getService<IFeatureManager>() }
-        observabilityManager =
-            LoggerLifecycleManager(
-                context = context,
-                featureManagerProvider = featureManagerProvider,
-                // Do not acquire configLock here. LoggerLifecycleManager calls these under its
-                // own lock while setters notify it under configLock.
-                consentRequired = { if (configApplied) configModel.consentRequired else _consentRequired },
-                consentGiven = { if (configApplied) configModel.consentGiven else _consentGiven },
-            ).also { it.initializeFromCachedConfig() }
+        if (observabilityManager == null) {
+            observabilityManager =
+                LoggerLifecycleManager(
+                    context = context,
+                    featureManagerProvider = featureManagerProvider,
+                    // Do not acquire configLock here. LoggerLifecycleManager calls these under its
+                    // own lock while setters notify it under configLock.
+                    consentRequired = { if (configApplied) configModel.consentRequired else _consentRequired },
+                    consentGiven = { if (configApplied) configModel.consentGiven else _consentGiven },
+                ).also { it.initializeFromCachedConfig() }
+        }
         logStartupDiagnostics(context)
 
         PreferenceStoreFix.ensureNoObfuscatedPrefStore(context)
@@ -281,12 +302,7 @@ internal class OneSignalImp : IOneSignal,
         ensureApplicationServiceStarted(context)
     }
 
-    /**
-     * One concise WARN line at init with the build/runtime facts most useful for
-     * release triage from a raw log capture: SDK version, the shared KMP module version,
-     * OS/API, device, host app + version, and the crash storage dir.
-     * Best-effort — never lets diagnostics interfere with init.
-     */
+    /** One WARN line of build and runtime facts for triage from a raw log. Best effort: never fails init. */
     @Suppress("TooGenericExceptionCaught", "SwallowedException")
     internal fun logStartupDiagnostics(context: Context) {
         try {
@@ -338,22 +354,31 @@ internal class OneSignalImp : IOneSignal,
         }
     }
 
-    private fun bootstrapServices(): StartupService {
-        val startupService = StartupService(services)
-        // bootstrap all services
-        startupService.bootstrap()
-        return startupService
+    private fun bootstrapOnce(context: Context): StartupService {
+        startupService?.let { return it }
+
+        initEssentials(context)
+        val started = bootstrapper.also { it.bootstrap() }
+        startupService = started
+
+        // Now that the IoC container is ready, subscribe the observability lifecycle
+        // manager to config store events so it reacts to fresh remote config.
+        observabilityManager?.subscribeToConfigStore(services.getService<ConfigModelStore>())
+        // The event recorder is a container service, so it can only be handed over now. The resolve
+        // cannot fail in practice (bootstrap already built the feature manager it needs), and the
+        // hand-over is fail-open inside the manager.
+        val eventRecorder = services.getServiceOrNull<IObservabilityEventRecorder>()
+        if (eventRecorder != null) {
+            observabilityManager?.attachEventRecorder(eventRecorder)
+        } else {
+            Logging.warn("OneSignal: event recorder unavailable, observability events will not ship")
+        }
+        return started
     }
 
     /**
-     * Fire-and-forget init. The actual work runs asynchronously on the IO pool, so this method
-     * cannot know the real outcome before it returns.
-     *
-     * Return value: always `true` once init has been kicked off (or is already in progress/done).
-     * It does NOT reflect init success — a failure surfaces later, either via a subsequent
-     * accessor throwing or by querying [isInitialized]. Callers (including wrapper SDKs) must not
-     * branch on this boolean to detect init failure; use the suspending [initWithContextSuspend],
-     * which returns an accurate result, when the outcome matters.
+     * Fire-and-forget: true once init is dispatched, running or done; false only for a null [context]
+     * or a synchronous start failure. Use [initWithContextSuspend] or [isInitialized] for the outcome.
      */
     @Suppress("ReturnCount", "TooGenericExceptionCaught")
     override fun initWithContext(
@@ -361,57 +386,78 @@ internal class OneSignalImp : IOneSignal,
         appId: String?,
     ): Boolean {
         Logging.log(LogLevel.DEBUG, "Calling deprecated initWithContext(context: $context, appId: $appId)")
-        if (context == null) throw nullParameter("initWithContext", "context")
-        if (appId == null) throw nullParameter("initWithContext", "appId")
 
-        // Warm OneSignalDispatchers on a dedicated daemon thread so the first production caller
-        // of suspendifyOnIO / launchOnSerialIO doesn't pay the ThreadPoolExecutor + dispatcher +
-        // scope construction cost on the main thread (observed as 5-20s main-thread blocks at the
-        // first foreground/background lifecycle event). prewarm() is idempotent and fire-and-forget.
-        OneSignalDispatchers.prewarm(context)
-
-        synchronized(initLock) {
-            if (initState.isSDKAccessible()) {
-                Logging.log(LogLevel.DEBUG, "initWithContext: SDK already initialized or in progress")
-                return true
-            }
-
-            // Publish state and its associated metadata atomically.
-            initFailureException = IllegalStateException("OneSignal initWithContext failed.")
-            initState = InitState.IN_PROGRESS
-            // Fresh latch for this init attempt -- prevents retry-after-FAILED waiters from
-            // observing the prior init's already-completed deferred.
-            suspendCompletion = CompletableDeferred()
-            StartupTimeline.initAttempt()
+        if (context == null) {
+            logNullArgument("initWithContext", "context")
+            return false
         }
 
-        // Tight try/catch around the only step that can throw synchronously *before* the
-        // dispatch (or runBlocking). ApplicationService.start does
-        // `context.applicationContext as Application`, which can ClassCastException in
-        // restricted hosts (Robolectric custom application factories, instrumentation context
-        // wrappers, multi-process content provider init order). If we don't transition to
-        // FAILED here, IN_PROGRESS would never be retired — every subsequent
-        // [initWithContext] would short-circuit (IN_PROGRESS counts as "accessible") and every
-        // accessor would deadlock on suspendCompletion.await(). Failures *inside*
-        // [internalInit] are owned by its own try/catch.
-        try {
-            ensureApplicationServiceStarted(context)
-        } catch (e: Exception) {
-            initFailureException?.addSuppressed(e)
-            completeInit(InitState.FAILED)
-            throw e
+        // Builds the dispatchers off the main thread, so the first suspendifyOnIO caller doesn't pay for it there.
+        OneSignalDispatchers.prewarm(context)
+
+        if (!gate.tryStart()) {
+            Logging.log(LogLevel.DEBUG, "initWithContext: SDK already initialized or in progress")
+            return true
+        }
+
+        // Claim this thread for the pre-dispatch work. A log listener that touches the SDK would
+        // otherwise wait for a job this thread has not launched. A throw must end FAILED.
+        val startedOk =
+            gate.runInit(finishIfUnfinished = false) {
+                try {
+                    ensureApplicationServiceStarted(context)
+                    true
+                } catch (e: Exception) {
+                    gate.addFailureCause(e)
+                    false
+                }
+            }
+        if (!startedOk) {
+            gate.complete(InitState.FAILED)
+            Logging.error("initWithContext failed to start the application service", gate.failure)
+            return false
         }
 
         // Dispatch init asynchronously so this method never blocks the caller. Callers that
-        // need to wait (accessors, login, logout) will block via suspendCompletion.
-        // Resolve IO first: lazy pools build it on the caller, which is main_lane_build_ms, not init's queue wait.
-        OneSignalDispatchers.IO
-        StartupTimeline.initQueued()
-        suspendifyOnIO {
-            StartupTimeline.initStarted()
-            internalInit(context, appId)
+        // need to wait (accessors, login, logout) block on the gate.
+        return scheduleInit(context, appId)
+    }
+
+    // The gate is IN_PROGRESS by now, so nothing may escape: a throw here would strand every accessor on it.
+    @Suppress("TooGenericExceptionCaught")
+    private fun scheduleInit(
+        context: Context,
+        appId: String?,
+    ): Boolean {
+        val started = AtomicBoolean(false)
+        try {
+            // Resolve IO first: lazy pools build it on the caller, which is main_lane_build_ms, not init's queue wait.
+            OneSignalDispatchers.IO
+            StartupTimeline.initQueued()
+            OneSignalDispatchers
+                .launchOnIO {
+                    started.set(true)
+                    StartupTimeline.initStarted()
+                    gate.runInit { internalInit(context, appId) }
+                }.invokeOnCompletion { cause ->
+                    // A full IO pool rejects the dispatch and cancels the job before it runs; left alone the
+                    // attempt stays IN_PROGRESS and every accessor blocks forever.
+                    if (!started.get()) failUnscheduledInit(cause)
+                }
+        } catch (e: Throwable) {
+            // A throw after the coroutine started belongs to a running init, not to scheduling it.
+            val running = started.get()
+            if (!running) failUnscheduledInit(e)
+            return running
         }
         return true
+    }
+
+    private fun failUnscheduledInit(cause: Throwable?) {
+        val failure = IllegalStateException("initWithContext could not be scheduled: the OneSignal IO pool rejected it", cause)
+        gate.addFailureCause(failure)
+        gate.complete(InitState.FAILED)
+        Logging.error("initWithContext could not be scheduled; marking init FAILED", failure)
     }
 
     /**
@@ -419,15 +465,9 @@ internal class OneSignalImp : IOneSignal,
      */
     override suspend fun initWithContext(context: Context?): Boolean {
         Logging.log(LogLevel.DEBUG, "initWithContext(context: $context)")
-        if (context == null) throw nullParameter("initWithContext", "context")
         return initWithContextSuspend(context, null)
     }
 
-    // ReturnCount: 4 returns vs detekt's limit of 2. The function intentionally has
-    // multiple early-return failure paths (user-locked, missing appId, exception). The
-    // existing detekt baseline entry was for the unannotated signature; once we added
-    // @Suppress(TooGenericExceptionCaught) the baseline ID no longer matched, so we
-    // suppress ReturnCount inline rather than churning the baseline.
     @Suppress("ReturnCount", "TooGenericExceptionCaught")
     private fun internalInit(
         context: Context,
@@ -439,60 +479,42 @@ internal class OneSignalImp : IOneSignal,
             // to device storage like SharedPreferences.
             if (!AndroidUtils.isAndroidUserUnlocked(context)) {
                 Logging.warn("initWithContext called when device storage is locked, no user data is accessible!")
-                completeInit(InitState.FAILED)
+                gate.complete(InitState.FAILED)
                 return false
             }
 
-            initEssentials(context)
+            val startupService = bootstrapOnce(context)
 
-            val startupService = bootstrapServices()
-
-            // Now that the IoC container is ready, subscribe the observability lifecycle
-            // manager to config store events so it reacts to fresh remote config.
-            observabilityManager?.subscribeToConfigStore(services.getService<ConfigModelStore>())
-            // The event recorder is a container service, so it can only be handed over now. The resolve
-            // cannot fail in practice (bootstrap already built the feature manager it needs), and the
-            // hand-over is fail-open inside the manager.
-            val eventRecorder = services.getServiceOrNull<IObservabilityEventRecorder>()
-            if (eventRecorder != null) {
-                observabilityManager?.attachEventRecorder(eventRecorder)
-            } else {
-                Logging.warn("OneSignal: event recorder unavailable, observability events will not ship")
-            }
-
-            val result = resolveAppId(appId, configModel, preferencesService)
+            val result = resolveAppIdV2(appId, configModel, preferencesService)
             if (result.failed) {
-                val message = "suspendInitInternal: no appId provided or found in local storage. Please pass a valid appId to initWithContext()."
-                val exception = IllegalStateException(message)
-                // attach the real crash cause to the init failure exception that will be throw shortly after
-                initFailureException?.addSuppressed(exception)
-                Logging.warn(message)
-                completeInit(InitState.FAILED)
+                val message = rejectedAppIdMessage(appId)
+                gate.addFailureCause(IllegalStateException(message))
+                if (appId == null) Logging.warn(message) else Logging.error(message)
+                gate.complete(InitState.FAILED)
                 return false
+            }
+            if (appId == null) {
+                Logging.warn("initWithContext: appId is null. Using the cached app ID ${result.appId}.")
+            } else if (!isUsableAppId(appId)) {
+                Logging.warn("initWithContext: appId is empty or contains a null byte. Using the cached app ID.")
             }
             applyResolvedAppId(configModel, result.appId!!) // safe because failed is false
             val forceCreateUser = result.forceCreateUser
 
             updateConfig()
             userSwitcher.initUser(forceCreateUser)
+            // Before start, so services never act on a setting the app already changed; before SUCCESS,
+            // so no direct call can overtake a queued one. Replayed calls must not go through the gate.
+            replayDeferredCalls()
             startupService.scheduleStart()
-            completeInit(InitState.SUCCESS)
+            gate.complete(InitState.SUCCESS)
             return true
         } catch (e: Exception) {
-            // Any unchecked throw from initEssentials / bootstrapServices / subscribeToConfigStore /
-            // attachEventRecorder / updateConfig / userSwitcher.initUser / startupService.scheduleStart would otherwise
-            // leave initState at IN_PROGRESS forever and `suspendCompletion` uncompleted —
-            // accessors and re-entrant suspend callers (e.g. SyncJobService) would deadlock on
-            // `await()`. Reach a terminal state via [completeInit] (atomic state+completion) and
-            // return `false`. The throw is captured on `initFailureException.addSuppressed(...)`
-            // so a subsequent accessor surfaces it to the caller. We deliberately don't rethrow
-            // here: the synchronous [initWithContext] dispatches this via `suspendifyOnIO { ... }`
-            // (which has no caller to rethrow to), so returning `false` on every path — including
-            // [initWithContextSuspend] — gives one consistent shape. Callers can query
-            // `initFailureException` (or just the returned `Boolean`) to react.
+            // Never rethrow: the sync initWithContext runs this via suspendifyOnIO, with no caller to
+            // catch it. Reaching FAILED unblocks every waiter; the cause is attached for the next log.
             Logging.error("OneSignal: internalInit threw unexpectedly; marking init FAILED", e)
-            initFailureException?.addSuppressed(e)
-            completeInit(InitState.FAILED)
+            gate.addFailureCause(e)
+            if (!gate.isSuccess) gate.complete(InitState.FAILED)
             return false
         }
     }
@@ -502,13 +524,11 @@ internal class OneSignalImp : IOneSignal,
         jwtBearerToken: String?,
     ) {
         Logging.log(LogLevel.DEBUG, "Calling deprecated login(externalId: $externalId, jwtBearerToken: ...${jwtBearerToken?.takeLast(8)})")
-        if (externalId == null) throw nullParameter("login", "externalId")
 
-        waitForInit(operationName = "login")
+        val id = requireExternalId(externalId, SdkOperation.LOGIN)
+        if (id == null || !gate.isReady(SdkOperation.LOGIN) || isMissing(id, "login: externalId")) return
 
-        if (isMissing(externalId, "login: externalId")) return
-
-        val context = loginHelper.switchUser(externalId, jwtBearerToken).context ?: return
+        val context = loginHelper.switchUser(id, jwtBearerToken).context ?: return
 
         suspendifyOnIO { loginHelper.enqueueLogin(context) }
     }
@@ -516,7 +536,7 @@ internal class OneSignalImp : IOneSignal,
     override fun logout() {
         Logging.log(LogLevel.DEBUG, "Calling deprecated logout()")
 
-        waitForInit(operationName = "logout")
+        if (!gate.isReady(SdkOperation.LOGOUT)) return
 
         val context = logoutHelper.switchUser() ?: return
 
@@ -527,29 +547,21 @@ internal class OneSignalImp : IOneSignal,
         externalId: String?,
         token: String?,
     ) {
-        // Must throw ahead of the body and the externalId check: that is the order the public API had.
-        if (token == null) throw nullParameter("updateUserJwt", "token")
-        Logging.log(LogLevel.DEBUG, "updateUserJwt(externalId: $externalId, token: ...${token.takeLast(8)})")
-        if (externalId == null) throw nullParameter("updateUserJwt", "externalId")
+        Logging.log(LogLevel.DEBUG, "updateUserJwt(externalId: $externalId, token: ...${token?.takeLast(8)})")
 
-        waitForInit(operationName = "updateUserJwt")
+        val id = requireExternalId(externalId, SdkOperation.UPDATE_USER_JWT)
+        if (token == null) logNullArgument(SdkOperation.UPDATE_USER_JWT.label, "token")
+        if (id == null || token == null || !gate.isReady(SdkOperation.UPDATE_USER_JWT)) return
+        if (isMissing(id, "updateUserJwt: externalId") || isMissing(token, "updateUserJwt: token")) return
 
-        if (isMissing(externalId, "updateUserJwt: externalId") || isMissing(token, "updateUserJwt: token")) return
-
-        jwtTokenStore.putJwt(externalId, token)
+        jwtTokenStore.putJwt(id, token)
         // Wake the queue so any deferred ops can dispatch with the fresh token.
         operationRepo.forceExecuteOperations()
     }
 
-    override fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
-        waitForInit(operationName = "addUserJwtInvalidatedListener")
-        jwtTokenStore.addUserJwtInvalidatedListener(listener)
-    }
+    override fun addUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) = deferredJwtListeners.add(listener)
 
-    override fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) {
-        waitForInit(operationName = "removeUserJwtInvalidatedListener")
-        jwtTokenStore.removeUserJwtInvalidatedListener(listener)
-    }
+    override fun removeUserJwtInvalidatedListener(listener: IUserJwtInvalidatedListener) = deferredJwtListeners.remove(listener)
 
     override fun <T> hasService(c: Class<T>): Boolean = services.hasService(c)
 
@@ -559,150 +571,7 @@ internal class OneSignalImp : IOneSignal,
 
     override fun <T> getAllServices(c: Class<T>): List<T> = services.getAllServices(c)
 
-    /**
-     * Blocking version that waits for initialization to complete.
-     * Uses runBlocking to bridge to the suspend implementation.
-     * Waits indefinitely until init completes and logs how long it took.
-     *
-     * @param operationName Optional operation name to include in error messages (e.g., "login", "logout")
-     */
-    private fun waitForInit(operationName: String? = null) {
-        if (initState == InitState.SUCCESS) {
-            return
-        }
-        // Intentionally dispatcher-less: wait on the calling thread's own event loop so resuming
-        // when init completes never depends on a free worker in a busy pool.
-        val wait = { runBlocking { waitUntilInitInternal(operationName) } }
-        // Only an in-progress init can block; NOT_STARTED and FAILED throw right away.
-        if (initState == InitState.IN_PROGRESS) StartupTimeline.mainWaitingForInit(wait) else wait()
-    }
-
-    /**
-     * Atomically transitions [initState] to a terminal state (SUCCESS or FAILED)
-     * and completes [suspendCompletion] so any waiters unblock.
-     *
-     * Both the state write and the completion run under [initLock]. This closes a
-     * race where another caller could observe the terminal state in between the two
-     * writes, call `initWithContext` to flip back to IN_PROGRESS, and replace
-     * [suspendCompletion] with a fresh deferred — at which point this thread's
-     * completion would prematurely unblock waiters of the *second* init.
-     */
-    private fun completeInit(terminalState: InitState) {
-        require(terminalState == InitState.SUCCESS || terminalState == InitState.FAILED) {
-            "completeInit requires a terminal state, got $terminalState"
-        }
-        StartupTimeline.initEnded(terminalState.name.lowercase())
-        synchronized(initLock) {
-            initState = terminalState
-            suspendCompletion.complete(Unit)
-        }
-        reportStartupTimeline()
-    }
-
-    // After completing, so a main thread still blocked in waitForInit is counted up to now.
-    // Must not throw: log listeners are customer code, and a throw here would fail a finished init.
-    @Suppress("TooGenericExceptionCaught", "SwallowedException")
-    private fun reportStartupTimeline() {
-        try {
-            if (StartupTimeline.claimReport()) Logging.info("OneSignal: ${StartupTimeline.summary()}")
-        } catch (_: Throwable) {
-        }
-    }
-
-    /**
-     * Suspend version that waits for initialization to complete.
-     * Waits indefinitely until init completes and logs how long it took.
-     *
-     * @param operationName Optional operation name to include in error messages (e.g., "login", "logout")
-     */
-    private suspend fun suspendUntilInit(operationName: String? = null) {
-        waitUntilInitInternal(operationName)
-    }
-
-    /**
-     * Common implementation for waiting until initialization completes.
-     * Waits indefinitely until init completes (SUCCESS or FAILED) to ensure consistent state.
-     * Logs how long initialization took when it completes.
-     *
-     * @param operationName Optional operation name to include in error messages (e.g., "login", "logout")
-     */
-    private suspend fun waitUntilInitInternal(operationName: String? = null) {
-        // Local-capture state + deferred under initLock so we await on the same generation
-        // we observed (a concurrent retry-after-FAILED can replace `suspendCompletion`).
-        val observedState: InitState
-        val completionToAwait: CompletableDeferred<Unit>
-        synchronized(initLock) {
-            observedState = initState
-            completionToAwait = suspendCompletion
-        }
-
-        when (observedState) {
-            InitState.NOT_STARTED -> throw IllegalStateException(notInitializedMessage(operationName))
-
-            InitState.IN_PROGRESS -> awaitInitCompletion(completionToAwait, operationName)
-
-            InitState.FAILED -> {
-                throw initFailureException ?: IllegalStateException("Initialization failed. Cannot proceed.")
-            }
-
-            else -> {
-                // SUCCESS - already initialized, no need to wait
-            }
-        }
-    }
-
-    private fun notInitializedMessage(operationName: String?): String =
-        if (operationName != null) {
-            "Must call 'initWithContext' before '$operationName'"
-        } else {
-            "Must call 'initWithContext' before use"
-        }
-
-    private suspend fun awaitInitCompletion(
-        completionToAwait: CompletableDeferred<Unit>,
-        operationName: String?,
-    ) {
-        Logging.debug("Waiting for init to complete...")
-
-        val startTime = System.currentTimeMillis()
-
-        // Wait indefinitely until init actually completes - ensures consistent state
-        // Function only returns when initState is SUCCESS or FAILED
-        // Non-blocking when called from coroutines. But if waitForInit() (which uses runBlocking)
-        // is called from the main thread, it blocks the main thread until init completes, which can
-        // ANR. This is intentional: an ANR is recoverable, an uncaught throw is not. To avoid it,
-        // call SDK methods from background threads or use the suspend API.
-        completionToAwait.await()
-
-        // Log how long initialization took
-        val elapsed = System.currentTimeMillis() - startTime
-        val message =
-            if (operationName != null) {
-                "OneSignalImp initialization completed before '$operationName' (took ${elapsed}ms)"
-            } else {
-                "OneSignalImp initialization completed (took ${elapsed}ms)"
-            }
-        Logging.debug(message)
-
-        // Re-check state after waiting - init might have failed during the wait
-        if (initState == InitState.FAILED) {
-            throw initFailureException ?: IllegalStateException("Initialization failed. Cannot proceed.")
-        }
-        // initState is guaranteed to be SUCCESS here - consistent state
-    }
-
-    private suspend fun <T> suspendAndReturn(getter: () -> T): T {
-        suspendUntilInit()
-        return getter()
-    }
-
-    // Blocks until init completes; [waitForInit] throws on NOT_STARTED / FAILED and
-    // returns once initState == SUCCESS.
-    private fun <T> waitAndReturn(getter: () -> T): T {
-        waitForInit()
-        return getter()
-    }
-
+    // Callers only reach this after checking [isInitialized], and SUCCESS is terminal.
     private fun <T> blockingGet(getter: () -> T): T {
         try {
             if (AndroidUtils.isRunningOnMainThread()) {
@@ -713,82 +582,62 @@ internal class OneSignalImp : IOneSignal,
             // because Looper.getMainLooper() is not mocked. This is safe to ignore.
             Logging.debug("Could not check main thread status (likely in test environment): ${e.message}")
         }
-        if (initState == InitState.SUCCESS) {
-            return getter()
-        }
-
-        // Intentionally dispatcher-less (see waitForInit).
-        return runBlocking {
-            suspendAndReturn(getter)
-        }
+        return getter()
     }
 
     // ===============================
     // Suspend API Implementation
     // ===============================
 
-    override suspend fun getSession(): ISessionManager =
-        withContext(ioDispatcher) {
-            suspendAndReturn { services.getService() }
-        }
+    override suspend fun getSession(): ISessionManager = awaitManager(sessionSource) ?: deferredSession
 
-    override suspend fun getNotifications(): INotificationsManager =
-        withContext(ioDispatcher) {
-            suspendAndReturn { services.getService() }
-        }
+    override suspend fun getNotifications(): INotificationsManager = awaitManager(notificationsSource) ?: deferredNotifications
 
-    override suspend fun getLocation(): ILocationManager =
-        withContext(ioDispatcher) {
-            suspendAndReturn { services.getService() }
-        }
+    override suspend fun getLocation(): ILocationManager = awaitManager(locationSource) ?: deferredLocation
 
-    override suspend fun getInAppMessages(): IInAppMessagesManager =
-        withContext(ioDispatcher) {
-            suspendAndReturn { services.getService() }
-        }
+    override suspend fun getInAppMessages(): IInAppMessagesManager = awaitManager(inAppMessagesSource) ?: deferredInAppMessages
 
-    override suspend fun getUser(): IUserManager =
-        withContext(ioDispatcher) {
-            suspendAndReturn { services.getService() }
-        }
+    override suspend fun getUser(): IUserManager = awaitManager(userSource) ?: deferredUser
 
-    override suspend fun getConsentRequired(): Boolean =
-        withContext(ioDispatcher) {
-            configModel.consentRequired ?: (_consentRequired == true)
-        }
+    // Suspends, never blocks, through an in-progress init; the returned deferred manager logs on use.
+    private suspend fun <T : Any> awaitManager(source: GatedSource<T>): T? = withContext(ioDispatcher) { source.awaitQuietly() }
 
-    override suspend fun setConsentRequired(required: Boolean) =
-        withContext(ioDispatcher) {
-            consentRequired = required
-        }
+    // The properties hold the value locally until init applies it, so these are safe before init.
+    override suspend fun getConsentRequired(): Boolean = afterInit(SdkOperation.GET_CONSENT_REQUIRED) { consentRequired }
 
-    override suspend fun getConsentGiven(): Boolean =
-        withContext(ioDispatcher) {
-            configModel.consentGiven ?: (_consentGiven == true)
-        }
+    override suspend fun setConsentRequired(required: Boolean) = afterInit(SdkOperation.SET_CONSENT_REQUIRED) { consentRequired = required }
 
-    override suspend fun setConsentGiven(value: Boolean) =
-        withContext(ioDispatcher) {
-            consentGiven = value
-        }
+    override suspend fun getConsentGiven(): Boolean = afterInit(SdkOperation.GET_CONSENT_GIVEN) { consentGiven }
 
-    override suspend fun getDisableGMSMissingPrompt(): Boolean =
-        withContext(ioDispatcher) {
-            configModel.disableGMSMissingPrompt
-        }
+    override suspend fun setConsentGiven(value: Boolean) = afterInit(SdkOperation.SET_CONSENT_GIVEN) { consentGiven = value }
 
-    override suspend fun setDisableGMSMissingPrompt(value: Boolean) =
-        withContext(ioDispatcher) {
-            _disableGMSMissingPrompt = value
-            configModel.disableGMSMissingPrompt = value
+    override suspend fun getDisableGMSMissingPrompt(): Boolean = afterInit(SdkOperation.GET_DISABLE_GMS_MISSING_PROMPT) { disableGMSMissingPrompt }
+
+    override suspend fun setDisableGMSMissingPrompt(value: Boolean) = afterInit(SdkOperation.SET_DISABLE_GMS_MISSING_PROMPT) { disableGMSMissingPrompt = value }
+
+    // Waits out an in-progress init so a value set now is not lost between updateConfig and SUCCESS.
+    // Before any attempt the value is local: choosing the IO pool here would latch it with no context.
+    private suspend fun <T> afterInit(
+        operation: SdkOperation,
+        block: () -> T,
+    ): T {
+        if (gate.state == InitState.NOT_STARTED) return block()
+        return withContext(ioDispatcher) {
+            gate.await(operation)
+            block()
         }
+    }
 
     override suspend fun initWithContextSuspend(
         context: Context?,
         appId: String?,
     ): Boolean {
         Logging.log(LogLevel.DEBUG, "initWithContext(context: $context, appId: $appId)")
-        if (context == null) throw nullParameter("initWithContextSuspend", "context")
+
+        if (context == null) {
+            logNullArgument("initWithContext", "context")
+            return false
+        }
 
         // Same warm-up as the synchronous variant. Reaching this entry point on the main thread
         // (e.g. SyncJobService.onStartJob -> suspendifyOnIO -> initWithContext(context)) pays the
@@ -796,43 +645,17 @@ internal class OneSignalImp : IOneSignal,
         // OneSignalDispatchers on a background thread before we touch [ioDispatcher].
         OneSignalDispatchers.prewarm(context)
 
-        // Observing a terminal SUCCESS must never require an IO worker (see waitForInit).
-        if (initState == InitState.SUCCESS) {
+        // Observing a terminal SUCCESS must never require an IO worker (see InitGate.isReady).
+        if (gate.isSuccess) {
             return true
         }
 
-        // Local-capture under the lock so that even if a concurrent retry-after-FAILED
-        // resets `suspendCompletion`, we await on the same generation we observed.
-        // Null means this caller is the one that starts init.
-        val completionToAwait: CompletableDeferred<Unit>? =
-            synchronized(initLock) {
-                if (initState.isSDKAccessible()) {
-                    suspendCompletion
-                } else {
-                    initState = InitState.IN_PROGRESS
-                    // Fresh latch for this init attempt.
-                    suspendCompletion = CompletableDeferred()
-                    StartupTimeline.initAttempt()
-                    // Only the call that actually starts init owns the failure-attribution exception.
-                    // Re-entrant callers must not overwrite it -- otherwise the failure stack trace
-                    // would point at the SyncJobService coroutine instead of the original initiator.
-                    initFailureException = IllegalStateException("OneSignal initWithContext failed.")
-                    null
-                }
-            }
-
-        if (completionToAwait != null) {
-            // Another caller has already started (or completed) init. Honor this method's
-            // contract by suspending until initialization is *fully* completed -- not just
-            // kicked off. This closes a race where re-entrant suspend callers (e.g. the
-            // SyncJobService entry point) would otherwise
-            // proceed to use IBackgroundService implementations like SessionService whose
-            // bootstrap() had not yet run, NPE'ing on still-null model fields.
+        if (!gate.tryStart()) {
+            // Another caller started init. Suspend until it is fully done, not just kicked off, so
+            // re-entrant callers (e.g. SyncJobService) never use services whose bootstrap has not run.
+            // Awaited on the caller's own context so the wait never queues behind init's own work.
             Logging.log(LogLevel.DEBUG, "initWithContext: init already in progress or completed, awaiting completion")
-            // Awaited on the caller's own context: waiting for, and resuming from, another
-            // caller's init must not queue behind the work that init itself is doing.
-            completionToAwait.await()
-            return initState == InitState.SUCCESS
+            return gate.await(SdkOperation.INIT_WITH_CONTEXT) == InitState.SUCCESS
         }
 
         // Only the caller that actually runs init needs the IO dispatcher, to keep its disk
@@ -840,9 +663,23 @@ internal class OneSignalImp : IOneSignal,
         // Resolved before initQueued, for the same reason as in the synchronous initWithContext.
         val dispatcher = ioDispatcher
         StartupTimeline.initQueued()
-        return withContext(dispatcher) {
-            StartupTimeline.initStarted()
-            internalInit(context, appId)
+        var started = false
+        try {
+            return withContext(dispatcher) {
+                started = true
+                StartupTimeline.initStarted()
+                gate.runInit { internalInit(context, appId) }
+            }
+        } catch (e: CancellationException) {
+            // A rejected dispatch cancels this coroutine without the caller cancelling it.
+            if (!started && coroutineContext.isActive) return false
+            throw e
+        } finally {
+            // A caller cancelled before dispatch would otherwise leave this attempt IN_PROGRESS forever.
+            if (!started) {
+                gate.addFailureCause(IllegalStateException("initWithContext was cancelled before init ran"))
+                gate.complete(InitState.FAILED)
+            }
         }
     }
 
@@ -851,15 +688,11 @@ internal class OneSignalImp : IOneSignal,
         jwtBearerToken: String?,
     ) = withContext(ioDispatcher) {
         Logging.log(LogLevel.DEBUG, "login(externalId: $externalId, jwtBearerToken: ...${jwtBearerToken?.takeLast(8)})")
-        if (externalId == null) throw nullParameter("loginSuspend", "externalId")
 
-        // suspendUntilInit throws on NOT_STARTED / FAILED (preserving initFailureException as the
-        // cause), and only returns once initState == SUCCESS — so no post-check is needed here.
-        suspendUntilInit(operationName = "login")
+        val id = requireExternalId(externalId, SdkOperation.LOGIN)
+        if (id == null || !gate.awaitReady(SdkOperation.LOGIN) || isMissing(id, "login: externalId")) return@withContext
 
-        if (isMissing(externalId, "login: externalId")) return@withContext
-
-        val context = loginHelper.switchUser(externalId, jwtBearerToken).context ?: return@withContext
+        val context = loginHelper.switchUser(id, jwtBearerToken).context ?: return@withContext
         loginHelper.enqueueLogin(context)
     }
 
@@ -876,16 +709,19 @@ internal class OneSignalImp : IOneSignal,
                 return@withContext OneSignalResult.failure(ErrorCode.INVALID_ARGUMENT, it)
             }
 
-            awaitInitForLogin()?.let { return@withContext it }
-
-            if (isMissing(externalId, "login: externalId") || externalId == null) {
-                return@withContext OneSignalResult.failure(
-                    ErrorCode.INVALID_ARGUMENT,
-                    "login: externalId is required",
-                )
+            val id = requireExternalId(externalId, SdkOperation.LOGIN)
+            if (id == null) {
+                return@withContext OneSignalResult.failure(ErrorCode.INVALID_ARGUMENT, nullArgumentMessage(SdkOperation.LOGIN.label, "externalId"))
+            }
+            val outcome = gate.await(SdkOperation.LOGIN)
+            if (outcome != InitState.SUCCESS || isMissing(id, "login: externalId")) {
+                if (outcome != InitState.SUCCESS) {
+                    return@withContext OneSignalResult.failure(ErrorCode.NOT_INITIALIZED, gate.logNotReady("login", outcome))
+                }
+                return@withContext OneSignalResult.failure(ErrorCode.INVALID_ARGUMENT, "login: externalId is required")
             }
 
-            val switched = loginHelper.switchUser(externalId, jwtBearerToken, profile)
+            val switched = loginHelper.switchUser(id, jwtBearerToken, profile)
             if (switched.context != null) {
                 val completed = loginHelper.enqueueLogin(switched.context, profile)
                 if (!completed.success) {
@@ -902,24 +738,10 @@ internal class OneSignalImp : IOneSignal,
                     return@withContext OneSignalResult.failure(error)
                 }
                 return@withContext OneSignalResult.success(
-                    loginHelper.loginData(externalId, profile, completed, switched.onesignalId),
+                    loginHelper.loginData(id, profile, completed, switched.onesignalId),
                 )
             }
-            OneSignalResult.success(loginHelper.loginData(externalId, profile, fallbackOnesignalId = switched.onesignalId))
-        }
-
-    /** Waits for init; returns a NOT_INITIALIZED failure instead of throwing when it never started or failed. */
-    internal suspend fun awaitInitForLogin(): OneSignalResult<LoginData>? =
-        try {
-            suspendUntilInit(operationName = "login")
-            null
-        } catch (e: CancellationException) {
-            // A subclass of IllegalStateException, so it must be rethrown before the catch below.
-            throw e
-        } catch (e: IllegalStateException) {
-            // Callers can ignore the result, so the failure has to show up in the log.
-            Logging.error("login(externalId, profile) skipped: ${e.message}", e)
-            OneSignalResult.failure(ErrorCode.NOT_INITIALIZED, e.message, cause = e)
+            OneSignalResult.success(loginHelper.loginData(id, profile, fallbackOnesignalId = switched.onesignalId))
         }
 
     private fun loginFailureMessage(wait: OperationWaitResult): String =
@@ -928,31 +750,15 @@ internal class OneSignalImp : IOneSignal,
     override suspend fun updateUserJwtSuspend(
         externalId: String?,
         token: String?,
-    ) {
-        // Ahead of the dispatch, where the intrinsic check used to run: after it, a cancelled scope
-        // would surface CancellationException instead and the stack would not name the caller.
-        if (token == null) throw nullParameter("updateUserJwtSuspend", "token")
-        updateUserJwtOnIo(externalId, token)
-    }
-
-    private suspend fun updateUserJwtOnIo(
-        externalId: String?,
-        token: String,
     ) = withContext(ioDispatcher) {
-        Logging.log(LogLevel.DEBUG, "updateUserJwtSuspend(externalId: $externalId, token: ...${token.takeLast(8)})")
-        if (externalId == null) throw nullParameter("updateUserJwtSuspend", "externalId")
+        Logging.log(LogLevel.DEBUG, "updateUserJwtSuspend(externalId: $externalId, token: ...${token?.takeLast(8)})")
 
-        suspendUntilInit(operationName = "updateUserJwt")
+        val id = requireExternalId(externalId, SdkOperation.UPDATE_USER_JWT)
+        if (token == null) logNullArgument(SdkOperation.UPDATE_USER_JWT.label, "token")
+        if (id == null || token == null || !gate.awaitReady(SdkOperation.UPDATE_USER_JWT)) return@withContext
+        if (isMissing(id, "updateUserJwt: externalId") || isMissing(token, "updateUserJwt: token")) return@withContext
 
-        if (!isInitialized) {
-            throw IllegalStateException("'initWithContext failed' before 'updateUserJwt'")
-        }
-
-        if (isMissing(externalId, "updateUserJwt: externalId") || isMissing(token, "updateUserJwt: token")) {
-            return@withContext
-        }
-
-        jwtTokenStore.putJwt(externalId, token)
+        jwtTokenStore.putJwt(id, token)
         operationRepo.forceExecuteOperations()
     }
 
@@ -960,15 +766,44 @@ internal class OneSignalImp : IOneSignal,
         withContext(ioDispatcher) {
             Logging.log(LogLevel.DEBUG, "logoutSuspend()")
 
-            suspendUntilInit(operationName = "logout")
+            if (!gate.awaitReady(SdkOperation.LOGOUT)) return@withContext
 
             val context = logoutHelper.switchUser() ?: return@withContext
             logoutHelper.enqueueLogout(context)
         }
-}
 
-// The kill switch's fallback keeps the crash a Java null used to hit in the non-null facade.
-private fun nullParameter(
-    method: String,
-    parameter: String,
-) = NullPointerException("Parameter specified as non-null is null: method com.onesignal.OneSignal.$method, parameter $parameter")
+    private fun requireExternalId(
+        externalId: String?,
+        operation: SdkOperation,
+    ): String? {
+        if (externalId != null) return externalId
+        logNullArgument(operation.label, "externalId")
+        return null
+    }
+
+    private fun logNullArgument(
+        method: String,
+        parameter: String,
+    ) {
+        Logging.error(nullArgumentMessage(method, parameter))
+    }
+
+    // isInitialized is false while init is in progress, which is the state a rejected init leaves behind.
+    private fun nullArgumentMessage(
+        method: String,
+        parameter: String,
+    ): String {
+        val problem = "$method: $parameter is null, so this call did not run."
+        return if (isInitialized) problem else "$problem The SDK is not initialized."
+    }
+
+    private fun rejectedAppIdMessage(appId: String?): String {
+        val problem =
+            when {
+                appId == null -> "initWithContext: appId is null and no app ID is cached"
+                appId.isEmpty() -> "initWithContext: appId is empty and no app ID is cached"
+                else -> "initWithContext: appId contains a null byte and no app ID is cached"
+            }
+        return "$problem, so initialization did not finish. The SDK is not initialized."
+    }
+}

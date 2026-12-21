@@ -537,4 +537,20 @@ class DeferredManagersTests : FunSpec({
         verify(exactly = 0) { store.addUserJwtInvalidatedListener(cancelled) }
         verify(exactly = 0) { store.removeUserJwtInvalidatedListener(any()) }
     }
+
+    test("a JWT listener added twice before ready is queued once, so one removal cancels it") {
+        val store = mockk<JwtTokenStore>(relaxed = true)
+        val source = FakeSource(store)
+        val deferred = DeferredJwtListeners(source)
+        val listener = mockk<IUserJwtInvalidatedListener>()
+
+        deferred.add(listener)
+        deferred.add(listener)
+        source.queued shouldBe listOf("addUserJwtInvalidatedListener")
+        deferred.remove(listener)
+
+        deferred.replay(store)
+        verify(exactly = 0) { store.addUserJwtInvalidatedListener(any()) }
+        verify(exactly = 0) { store.removeUserJwtInvalidatedListener(any()) }
+    }
 })

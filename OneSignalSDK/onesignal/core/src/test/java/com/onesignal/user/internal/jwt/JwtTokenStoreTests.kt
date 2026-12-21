@@ -1,5 +1,6 @@
 package com.onesignal.user.internal.jwt
 
+import com.onesignal.common.threading.Waiter
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys
 import com.onesignal.core.internal.preferences.PreferenceStores
 import com.onesignal.debug.LogLevel
@@ -7,7 +8,20 @@ import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.MockPreferencesService
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** Holds asks' deliveries until [runAll], so a test decides what happens before they run. */
+private class HeldDeliveries(store: JwtTokenStore) {
+    private val held = mutableListOf<suspend () -> Unit>()
+
+    init {
+        store.launchDelivery = { held.add(it) }
+    }
+
+    fun runAll() = runBlocking { while (held.isNotEmpty()) held.removeAt(0)() }
+}
 
 class JwtTokenStoreTests : FunSpec({
     beforeEach {
@@ -56,6 +70,30 @@ class JwtTokenStoreTests : FunSpec({
         store.getJwt("alice") shouldBe null
     }
 
+    test("invalidateRejectedJwt removes the rejected token, or asks when none is stored") {
+        val store = JwtTokenStore(MockPreferencesService())
+        store.putJwt("alice", "token-a")
+
+        store.invalidateRejectedJwt("alice", "token-a")
+        store.invalidateRejectedJwt("bob", null)
+
+        store.getJwt("alice") shouldBe null
+        store.pendingTokenAsks() shouldBe listOf("alice", "bob")
+    }
+
+    test("invalidateRejectedJwt keeps a token stored after the rejected one and does not ask") {
+        val store = JwtTokenStore(MockPreferencesService())
+        store.putJwt("alice", "token-a2")
+        store.putJwt("bob", "token-b")
+
+        store.invalidateRejectedJwt("alice", "token-a1")
+        store.invalidateRejectedJwt("bob", null)
+
+        store.getJwt("alice") shouldBe "token-a2"
+        store.getJwt("bob") shouldBe "token-b"
+        store.pendingTokenAsks() shouldBe emptyList()
+    }
+
     test("invalidateJwt on an absent externalId is a no-op (no crash)") {
         val store = JwtTokenStore(MockPreferencesService())
 
@@ -88,16 +126,31 @@ class JwtTokenStoreTests : FunSpec({
     }
 
     test("pruneToExternalIds removes tokens whose externalId is not in the active set") {
-        val store = JwtTokenStore(MockPreferencesService())
-        store.putJwt("alice", "token-a")
-        store.putJwt("bob", "token-b")
-        store.putJwt("chris", "token-c")
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        val store = JwtTokenStore(prefs)
 
         store.pruneToExternalIds(setOf("alice", "chris"))
 
         store.getJwt("alice") shouldBe "token-a"
         store.getJwt("bob") shouldBe null
         store.getJwt("chris") shouldBe "token-c"
+    }
+
+    test("pruneToExternalIds keeps a token stored this session") {
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).putJwt("alice", "token-a")
+        val store = JwtTokenStore(prefs)
+        store.putJwt("bob", "token-b")
+
+        store.pruneToExternalIds(emptySet())
+
+        store.getJwt("alice") shouldBe null
+        store.getJwt("bob") shouldBe "token-b"
     }
 
     test("subscribers are notified when a new JWT is put") {
@@ -151,22 +204,102 @@ class JwtTokenStoreTests : FunSpec({
         updatedCalls.size shouldBe 0
     }
 
-    test("IUserJwtInvalidatedListener is NOT notified when invalidating a non-existent token") {
+    test("invalidating a user with no stored token still asks for one") {
         val store = JwtTokenStore(MockPreferencesService())
-        val invalidatedCalls = mutableListOf<String>()
-        store.addUserJwtInvalidatedListener { event -> invalidatedCalls.add(event.externalId) }
+        var firedExternalId: String? = null
+        val waiter = Waiter()
+        store.addUserJwtInvalidatedListener { event ->
+            firedExternalId = event.externalId
+            waiter.wake()
+        }
 
         store.invalidateJwt("alice")
-        Thread.sleep(50) // allow async dispatch (no-op here, but defensive)
+        waiter.waitForWake()
 
-        invalidatedCalls.isEmpty() shouldBe true
+        firedExternalId shouldBe "alice"
+    }
+
+    test("a user is asked once until a token is stored for it") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.putJwt("alice", "token-1")
+        store.invalidateJwt("alice")
+        store.askForToken("alice")
+        deliveries.runAll()
+        calls shouldBe listOf("alice")
+
+        store.putJwt("alice", "token-2")
+        store.pendingTokenAsks() shouldBe emptyList()
+        store.invalidateJwt("alice")
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice")
+    }
+
+    test("clearAsk lets a user be asked again") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.askForToken("alice")
+        deliveries.runAll()
+        store.clearAsk("alice")
+        store.askForToken("alice")
+        deliveries.runAll()
+
+        calls shouldBe listOf("alice", "alice")
+    }
+
+    test("a listener added before an ask is delivered hears it once") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val earlyCalls = mutableListOf<String>()
+        val lateCalls = mutableListOf<String>()
+        store.addUserJwtInvalidatedListener { event -> earlyCalls.add(event.externalId) }
+
+        store.askForToken("alice")
+        store.addUserJwtInvalidatedListener { event -> lateCalls.add(event.externalId) }
+        deliveries.runAll()
+
+        earlyCalls shouldBe listOf("alice")
+        lateCalls shouldBe listOf("alice")
+    }
+
+    test("an ask answered before it is delivered is not delivered") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.askForToken("alice")
+        store.putJwt("alice", "token-a")
+        deliveries.runAll()
+
+        calls shouldBe emptyList()
+    }
+
+    test("an ask answered and made again before delivery is delivered once") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+
+        store.askForToken("alice")
+        store.putJwt("alice", "token-a")
+        store.invalidateJwt("alice")
+        deliveries.runAll()
+
+        calls shouldBe listOf("alice")
     }
 
     test("throwing IUserJwtInvalidatedListener subscriber is isolated; other subscribers still fire") {
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "token-a")
         val laterCalls = mutableListOf<String>()
-        val waiter = com.onesignal.common.threading.Waiter()
+        val waiter = Waiter()
         store.addUserJwtInvalidatedListener { _ -> throw RuntimeException("boom") }
         store.addUserJwtInvalidatedListener { event ->
             laterCalls.add(event.externalId)
@@ -181,10 +314,13 @@ class JwtTokenStoreTests : FunSpec({
     }
 
     test("pruneToExternalIds fires for each removed externalId") {
-        val store = JwtTokenStore(MockPreferencesService())
-        store.putJwt("alice", "token-a")
-        store.putJwt("bob", "token-b")
-        store.putJwt("chris", "token-c")
+        val prefs = MockPreferencesService()
+        JwtTokenStore(prefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        val store = JwtTokenStore(prefs)
         val calls = mutableListOf<String>()
         store.addInternalUpdateListener(
             object : IJwtUpdateListener {
@@ -248,7 +384,7 @@ class JwtTokenStoreTests : FunSpec({
         store.putJwt("alice", "stale-token")
 
         var firedExternalId: String? = null
-        val waiter = com.onesignal.common.threading.Waiter()
+        val waiter = Waiter()
         store.addUserJwtInvalidatedListener { event ->
             firedExternalId = event.externalId
             waiter.wake()
@@ -260,33 +396,59 @@ class JwtTokenStoreTests : FunSpec({
         firedExternalId shouldBe "alice"
     }
 
-    test("late IUserJwtInvalidatedListener subscriber does not receive earlier events (pure pub/sub)") {
-        // Matches iOS: only listeners subscribed at the time of the fire receive the event.
+    test("a listener added later is told every ask still unanswered") {
+        // Matches iOS: an ask nobody heard is replayed when a listener is added.
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "stale-token")
-
-        // Fire before any developer listener is registered.
         store.invalidateJwt("alice")
-        Thread.sleep(50) // allow async dispatch
+        store.invalidateJwt("bob")
+        store.invalidateJwt("chris")
+        store.putJwt("chris", "fresh-token")
 
-        // Late subscriber must not receive the earlier event.
-        var lateFired = false
-        store.addUserJwtInvalidatedListener { lateFired = true }
-        Thread.sleep(50)
-        lateFired shouldBe false
+        val calls = CopyOnWriteArrayList<String>()
+        val deliveries = HeldDeliveries(store)
+        store.addUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+        deliveries.runAll()
+
+        calls shouldBe listOf("alice", "bob")
+    }
+
+    test("adding the same listener again registers it once and replays unanswered asks") {
+        val store = JwtTokenStore(MockPreferencesService())
+        val deliveries = HeldDeliveries(store)
+        val calls = mutableListOf<String>()
+        val listener = com.onesignal.IUserJwtInvalidatedListener { event -> calls.add(event.externalId) }
+        store.addUserJwtInvalidatedListener(listener)
+        store.askForToken("alice")
+        deliveries.runAll()
+        calls shouldBe listOf("alice")
+
+        store.addUserJwtInvalidatedListener(listener)
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice")
+
+        store.askForToken("bob")
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice", "bob")
+
+        store.removeUserJwtInvalidatedListener(listener)
+        store.invalidateJwt("chris")
+        deliveries.runAll()
+        calls shouldBe listOf("alice", "alice", "bob")
     }
 
     test("removeUserJwtInvalidatedListener stops further notifications") {
         val store = JwtTokenStore(MockPreferencesService())
         store.putJwt("alice", "token")
 
+        val deliveries = HeldDeliveries(store)
         var fireCount = 0
         val listener = com.onesignal.IUserJwtInvalidatedListener { _ -> fireCount++ }
         store.addUserJwtInvalidatedListener(listener)
-        store.removeUserJwtInvalidatedListener(listener)
 
         store.invalidateJwt("alice")
-        Thread.sleep(50)
+        store.removeUserJwtInvalidatedListener(listener)
+        deliveries.runAll()
 
         fireCount shouldBe 0
     }

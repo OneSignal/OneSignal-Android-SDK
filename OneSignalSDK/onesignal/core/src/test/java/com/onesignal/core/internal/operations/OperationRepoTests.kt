@@ -49,6 +49,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Mocks used by every test in this file
@@ -85,7 +86,11 @@ private class Mocks(
             mockExecutor
         }
 
-    val jwtTokenStore: JwtTokenStore = JwtTokenStore(MockPreferencesService())
+    // Exposed so a test can store tokens as a previous session; the store reads it on first use.
+    val jwtPrefs = MockPreferencesService()
+    val jwtTokenStore: JwtTokenStore = JwtTokenStore(jwtPrefs)
+
+    val identityModelStore = MockHelper.identityModelStore()
 
     var identityVerificationService = CoreInternalMocks.identityVerificationService()
 
@@ -102,6 +107,7 @@ private class Mocks(
                 getNewRecordState(configModelStore),
                 jwtTokenStore,
                 identityVerificationService,
+                identityModelStore,
                 SessionStateModelStore(MockPreferencesService()),
             ),
             recordPrivateCalls = true,
@@ -133,6 +139,7 @@ class OperationRepoTests : FunSpec({
                     getNewRecordState(mocks.configModelStore),
                     JwtTokenStore(MockPreferencesService()),
                     CoreInternalMocks.identityVerificationService(),
+                    MockHelper.identityModelStore(),
                     SessionStateModelStore(MockPreferencesService()),
                 ),
             )
@@ -180,8 +187,9 @@ class OperationRepoTests : FunSpec({
     }
 
     test("enqueue dedupes LoginUserOperation for same onesignalId and merges existingOnesignalId") {
-        // Reproduces the RecoverFromDroppedLoginBug race: a recovery login op
-        // (existingOnesignalId=null) is already queued; an incoming enqueueLogin
+        // First seen as a race with the RecoverFromDroppedLoginBug service, which SDK-5776
+        // removed. It still happens when the app repeats a login before the saved one is
+        // loaded. A login op (existingOnesignalId=null) is already queued; the incoming
         // op for the same user carries the anon UUID needed for conversion.
         // Dedup must merge the incoming existingOnesignalId into the queued op
         // and transfer the waiter so the caller receives the real result.
@@ -274,11 +282,13 @@ class OperationRepoTests : FunSpec({
 
     test("enqueue dedupe does not merge a local existingOnesignalId onto the queued op") {
         // Regression: when upgrading from 5.0.0-5.1.7, an anon user's backend-create
-        // may have been dropped, so its onesignalId is still "local-". If
-        // RecoverFromDroppedLoginBug wins the race (queued op has existingOnesignalId=null,
-        // canStartExecute=true), we must NOT overwrite it with the incoming op's local
-        // existingOnesignalId — doing so flips canStartExecute to false and strands the op
-        // forever (the local id will never receive an idTranslation).
+        // may have been dropped, so its onesignalId is still "local-". If a login with no
+        // existingOnesignalId is queued first (canStartExecute=true), we must NOT
+        // overwrite it with the incoming op's local existingOnesignalId. Doing so flips
+        // canStartExecute to false and strands the op forever (the local id will never
+        // receive an idTranslation). That first login came from the RecoverFromDroppedLoginBug
+        // service when this was written. Since SDK-5776 it is the app repeating a login before
+        // the saved one is loaded.
         val mocks = Mocks()
         val operationRepo = mocks.operationRepo
 
@@ -1165,6 +1175,42 @@ class OperationRepoTests : FunSpec({
         mocks.operationRepo.queue[1].operation shouldBe op2
     }
 
+    test("loadSavedOperations keeps JWTs for the current user and users with saved work, and drops the rest") {
+        val mocks = Mocks()
+        JwtTokenStore(mocks.jwtPrefs).apply {
+            putJwt("alice", "token-a")
+            putJwt("bob", "token-b")
+            putJwt("chris", "token-c")
+        }
+        mocks.identityModelStore.model.externalId = "bob"
+        mocks.operationModelStore.add(mockOperation(externalId = "alice"))
+
+        mocks.operationRepo.loadSavedOperations()
+
+        val nextSession = JwtTokenStore(mocks.jwtPrefs)
+        nextSession.getJwt("alice") shouldBe "token-a"
+        nextSession.getJwt("bob") shouldBe "token-b"
+        nextSession.getJwt("chris") shouldBe null
+        mocks.jwtTokenStore.pendingTokenAsks() shouldBe emptyList()
+    }
+
+    test("loadSavedOperations keeps the JWT of a user whose work was enqueued while it loaded") {
+        val mocks = Mocks()
+        JwtTokenStore(mocks.jwtPrefs).putJwt("alice", "token-a")
+        mocks.identityModelStore.model.externalId = "alice"
+        val loading = Waiter()
+        every { mocks.operationModelStore.loadOperations() } answers { runBlocking { loading.waitForWake() } }
+
+        // Like a logout while saved work loads: alice's op is enqueued, then alice stops being current.
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "alice"))
+        mocks.identityModelStore.model.externalId = null
+        loading.wake()
+        mocks.operationRepo.awaitInitialized()
+
+        JwtTokenStore(mocks.jwtPrefs).getJwt("alice") shouldBe "token-a"
+    }
+
     test("a retrying operation does not block operations on other records") {
         // Given
         val mocks = Mocks()
@@ -1595,6 +1641,60 @@ class OperationRepoTests : FunSpec({
         mocks.jwtTokenStore.getJwt("alice") shouldBe null
         // Op was re-queued (not dropped from store).
         verify(exactly = 0) { mocks.operationModelStore.remove(opId) }
+    }
+
+    test("FAIL_UNAUTHORIZED keeps a JWT stored while the request was in flight and retries with it") {
+        val mocks = Mocks()
+        mocks.identityVerificationService = CoreInternalMocks.identityVerificationService(
+            newCodePathsRun = true,
+            ivBehaviorActive = true,
+        )
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+        mocks.jwtTokenStore.putJwt("alice", "stale-token")
+        val signedWith = CopyOnWriteArrayList<String?>()
+        coEvery { mocks.executor.execute(any()) } coAnswers {
+            signedWith.add(mocks.jwtTokenStore.getJwt("alice"))
+            if (signedWith.size == 1) {
+                mocks.jwtTokenStore.putJwt("alice", "fresh-token")
+                ExecutionResponse(ExecutionResult.FAIL_UNAUTHORIZED)
+            } else {
+                ExecutionResponse(ExecutionResult.SUCCESS)
+            }
+        }
+        val asks = CopyOnWriteArrayList<String>()
+        mocks.jwtTokenStore.addUserJwtInvalidatedListener { event -> asks.add(event.externalId) }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "alice"))
+        mocks.operationRepo.forceExecuteOperations()
+
+        coVerify(timeout = 2_000, exactly = 2) { mocks.executor.execute(any()) }
+        delay(100)
+        signedWith shouldBe listOf("stale-token", "fresh-token")
+        mocks.jwtTokenStore.getJwt("alice") shouldBe "fresh-token"
+        asks shouldBe emptyList()
+    }
+
+    test("an op held for a missing JWT asks the app for one, once") {
+        val mocks = Mocks()
+        mocks.identityVerificationService = CoreInternalMocks.identityVerificationService(
+            newCodePathsRun = true,
+            ivBehaviorActive = true,
+        )
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+
+        val asks = CopyOnWriteArrayList<String>()
+        mocks.jwtTokenStore.addUserJwtInvalidatedListener { event -> asks.add(event.externalId) }
+
+        mocks.operationRepo.start()
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        mocks.operationRepo.enqueue(mockOperation(externalId = "bob"))
+        delay(200)
+        mocks.operationRepo.forceExecuteOperations()
+        delay(200)
+
+        asks shouldBe listOf("bob")
+        coVerify(exactly = 0) { mocks.executor.execute(any()) }
     }
 
     test("FAIL_NORETRY wakes enqueueAndAwaitResult with HTTP status and body") {
@@ -2059,6 +2159,7 @@ class OperationRepoTests : FunSpec({
                 getNewRecordState(configModelStore),
                 JwtTokenStore(MockPreferencesService()),
                 CoreInternalMocks.identityVerificationService(),
+                MockHelper.identityModelStore(),
                 SessionStateModelStore(MockPreferencesService()),
             )
         operationRepo.bindHoldBackgroundHttp { true }

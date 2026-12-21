@@ -54,6 +54,13 @@ internal class MockHttpConnectionFactory(
             if (headersCommitted) {
                 throw IllegalStateException("Cannot set request property '$key' after connection is made")
             }
+            // Android's OkHttp-backed connection strips one trailing line break, then rejects
+            // control characters other than tab, and DEL.
+            value?.removeSuffix("\r\n")?.removeSuffix("\n")?.removeSuffix("\r")?.forEach { c ->
+                if ((c <= '\u001f' && c != '\t') || c == '\u007f') {
+                    throw IllegalArgumentException("Unexpected char in header value for '$key'")
+                }
+            }
             super.setRequestProperty(key, value)
         }
 

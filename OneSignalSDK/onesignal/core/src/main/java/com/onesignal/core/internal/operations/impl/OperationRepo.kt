@@ -9,6 +9,7 @@ import com.onesignal.core.internal.background.IBackgroundService
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.config.impl.IdentityVerificationService
+import com.onesignal.core.internal.operations.CachedLocalUser
 import com.onesignal.core.internal.operations.ExecutionResponse
 import com.onesignal.core.internal.operations.ExecutionResult
 import com.onesignal.core.internal.operations.GroupComparisonType
@@ -22,6 +23,7 @@ import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.session.internal.session.operations.CreateSessionOperation
 import com.onesignal.session.internal.session.operations.SessionStateModelStore
+import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.jwt.JwtTokenStore
 import com.onesignal.user.internal.operations.LoginUserOperation
@@ -49,6 +51,7 @@ internal class OperationRepo(
     private val _newRecordState: NewRecordsState,
     private val _jwtTokenStore: JwtTokenStore,
     private val _identityVerificationService: IdentityVerificationService,
+    private val identityModelStore: IdentityModelStore,
     sessionStateStore: SessionStateModelStore,
 ) : IOperationRepo, IStartableService, IBackgroundService {
 
@@ -113,6 +116,7 @@ internal class OperationRepo(
 
     private val executorsMap: Map<String, IOperationExecutor>
     internal val queue = mutableListOf<OperationQueueItem>()
+
     private val inFlightLogins = mutableMapOf<String, OperationQueueItem>()
     private val waiter = WaiterWithValue<LoopWaiterMessage>()
     private var paused = false
@@ -163,6 +167,16 @@ internal class OperationRepo(
 
     internal fun bindRequestBackgroundSchedule(request: () -> Unit) {
         this.requestBackgroundSchedule = request
+    }
+
+    // The user restored from disk at init, while its onesignalId was still local. Handed over by
+    // UserSwitcher.initUser before start() and used by the first loadSavedOperations.
+    @Volatile
+    private var cachedLocalUser: CachedLocalUser? = null
+    private val cachedLocalUserRepairRan = AtomicBoolean(false)
+
+    override fun setCachedLocalUser(user: CachedLocalUser) {
+        cachedLocalUser = user
     }
 
     private val initialized = CompletableDeferred<Unit>()
@@ -284,9 +298,12 @@ internal class OperationRepo(
             onJwtConfigHydrated(ivRequired)
         }
         _configModelStore.subscribe(consentChangeHandler)
+        // Work enqueued while saved work loads reaches the queue only after the JWT prune, so the
+        // prune also keeps the user who was current when loading began, in case they log out.
+        val userAtStart = identityModelStore.model.externalId
         scope.launch {
             // load saved operations first then start processing the queue to ensure correct operation order
-            loadSavedOperations()
+            loadSavedOperations(userAtStart)
             processQueueForever()
         }
     }
@@ -411,7 +428,7 @@ internal class OperationRepo(
                     // Attach waiters, or wake them if execute already finished (post-create delay).
                     if (existingInQueue != null) {
                         val existingOp = existing.operation as LoginUserOperation
-                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. RecoverFromDroppedLoginBug enqueued with null).
+                        // Preserve the anon-user conversion link if the queued op lacks it (e.g. the app repeated a login before the saved one was loaded).
                         // Skip local ids: merging one would flip canStartExecute to false and strand the op,
                         // since a local id that never hit the backend will never receive an idTranslation.
                         val incomingExistingId = op.existingOnesignalId
@@ -677,6 +694,9 @@ internal class OperationRepo(
                     ?: throw Exception("Could not find executor for operation ${startingOp.operation.name}")
 
             val operations = ops.map { it.operation }
+            // The token the executor signs with, so a 401 that comes back after the app stored
+            // a newer one doesn't discard it.
+            val signedWithJwt = startingOp.operation.externalId?.let { _jwtTokenStore.getJwt(it) }
             val response = executor.execute(operations)
 
             Logging.debug("OperationRepo: execute response = ${response.result}")
@@ -706,6 +726,7 @@ internal class OperationRepo(
                                 startingOp,
                                 ops,
                                 _jwtTokenStore,
+                                signedWithJwt,
                                 _identityVerificationService.ivBehaviorActive,
                                 response,
                             )
@@ -977,11 +998,6 @@ internal class OperationRepo(
         return (queue.map { it.retryAt } + listOfNotNull(sessionsHold)).filter { it > now }.minOrNull()
     }
 
-    /**
-     * Load saved operations from preference service and add them into the queue
-     * NOTE: Sometimes the loading might take longer than expected due to I/O reads from disk,
-     *       so always ensure this is call off the main thread.
-     */
     override fun hasSessionCreate(localSessionId: String): Boolean =
         synchronized(queue) {
             // Session state loads with its store, so a sent or dropped create is known before saved operations load.
@@ -989,7 +1005,15 @@ internal class OperationRepo(
                 (initialized.isCompleted && _operationModelStore.list().any { (it as? CreateSessionOperation)?.localSessionId == localSessionId })
         }
 
-    internal fun loadSavedOperations() {
+    /**
+     * Load saved operations from preference service and add them into the queue
+     * NOTE: Sometimes the loading might take longer than expected due to I/O reads from disk,
+     *       so always ensure this is call off the main thread.
+     */
+    internal fun loadSavedOperations(userAtStart: String? = null) {
+        // Whatever is queued before the load was enqueued in this process. The load puts the
+        // operations saved by earlier processes in front of it.
+        val enqueuedThisProcess = synchronized(queue) { queue.map { it.operation }.toSet() }
         _operationModelStore.loadOperations()
         for (operation in _operationModelStore.list().reversed()) {
             internalEnqueue(
@@ -999,7 +1023,53 @@ internal class OperationRepo(
                 index = 0,
             )
         }
+        repairCachedLocalUserOnce(enqueuedThisProcess)
+        // After the repair, which can queue work for a user the app has logged out since init.
+        pruneJwtsWithoutWork(userAtStart)
         initialized.complete(Unit)
+    }
+
+    /**
+     * Runs the cached user repair on the first load of the process, after the saved operations are
+     * queued and before any of them executes. A failure is logged and the queue starts as it was
+     * loaded. This scope has no exception handler, so a throw here would crash every cold start.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun repairCachedLocalUserOnce(enqueuedThisProcess: Set<Operation>) {
+        val firstLoad = cachedLocalUserRepairRan.compareAndSet(false, true)
+        val user = cachedLocalUser
+        cachedLocalUser = null
+        if (!firstLoad || user == null) return
+
+        val repaired =
+            try {
+                synchronized(queue) {
+                    repairCachedLocalUser(
+                        user,
+                        enqueuedThisProcess,
+                        _operationModelStore,
+                        _configModelStore.model.useIdentityVerification,
+                        enqueueIntoBucket,
+                    )
+                }
+            } catch (e: Exception) {
+                Logging.error("OperationRepo: could not repair the cached user ${user.onesignalId}", e)
+                false
+            }
+        if (repaired) {
+            // The repair does not go through internalEnqueue, so wake the loop the way it does.
+            if (holdBackgroundHttp() && !isInForeground()) requestBackgroundSchedule()
+            waiter.wake(LoopWaiterMessage(false, 0))
+        }
+    }
+
+    // Only the current user and users with work can still sign a request. Runs before the queue
+    // starts, so no op has been taken off it to execute yet.
+    private fun pruneJwtsWithoutWork(userAtStart: String?) {
+        val keep = synchronized(queue) { queue.mapNotNullTo(mutableSetOf()) { it.operation.externalId } }
+        userAtStart?.let { keep.add(it) }
+        identityModelStore.model.externalId?.let { keep.add(it) }
+        _jwtTokenStore.pruneToExternalIds(keep)
     }
 
     companion object {

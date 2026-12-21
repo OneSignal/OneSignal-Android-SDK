@@ -69,6 +69,7 @@ private class SessionQueueMocks(
                 getNewRecordState(configModelStore),
                 JwtTokenStore(MockPreferencesService()),
                 identityVerificationService,
+                MockHelper.identityModelStore(),
                 sessionStateStore,
             ),
             recordPrivateCalls = true,

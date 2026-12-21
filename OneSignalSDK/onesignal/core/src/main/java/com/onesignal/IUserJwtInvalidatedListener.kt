@@ -10,9 +10,11 @@ package com.onesignal
  * (`OneSignalDispatchers.launchOnDefault`). Implementations should not assume a
  * specific thread and should re-dispatch to the UI thread if needed.
  *
- * Pure pub/sub: only listeners subscribed at the time of the invalidation
- * receive the event. Subscribe early (e.g. in `Application.onCreate`) to avoid
- * missing cold-start 401s.
+ * Also fired when a user's requests are waiting on a JWT and none is stored,
+ * such as after a login without one. Each user is asked once until a JWT is
+ * supplied for them. A listener added later is told about every user still
+ * waiting on one. Adding a listener that is already subscribed keeps one
+ * subscription and tells it about those users again.
  */
 fun interface IUserJwtInvalidatedListener {
     /**

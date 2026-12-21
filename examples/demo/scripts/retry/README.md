@@ -35,7 +35,7 @@ cd examples/demo/scripts/retry
 
 | Command | Does |
 | --- | --- |
-| `fail <route> <status> [--times N] [--retry-after S] [--add]` | Fail matching requests. Status `0` drops the connection, like being offline. Without `--times` it fails until `clear`. `--add` keeps earlier rules. Applies right away. |
+| `fail <route> <status> [--times N] [--retry-after S] [--delay S] [--add]` | Fail matching requests. Status `0` drops the connection, like being offline. `--delay` holds each request that many seconds first, so the app can act while it is in flight. Without `--times` it fails until `clear`. `--add` keeps earlier rules. Applies right away. |
 | `clear` / `rules` | Remove or show the rules |
 | `report [regex]` | Per operation: each attempt, the gap since the previous one, and the gap expected. Also lists any SDK request sent during a Retry-After |
 | `reset-log` | Forget recorded attempts, for example between scenarios |
@@ -74,9 +74,10 @@ What the SDK should do:
   login and custom events stop on it. A 401 or 403 on a request signed with a Bearer token instead
   holds it, and its retry count, until a new JWT is set. `report` flags the same body sent again
   after a request ended, and takes a different body after a hold as a new request, which is a
-  guess: a held operation batched with newer ones also comes back with a new body. A logged-in
-  Create User dropped on a 4xx is sent again on the next cold start (`RecoverFromDroppedLoginBug`),
-  so that resend is flagged too but is expected.
+  guess: a held operation batched with newer ones also comes back with a new body. A Create User
+  dropped on a 4xx is sent again on the next cold start while that user is still the cached one
+  with a local id (the cached user repair in `OperationRepo.loadSavedOperations`), so that resend
+  is flagged too but is expected.
 - **Retry-After** is the minimum wait for that request, capped at 1h. `HttpClient` also holds
   every SDK request, on any route, until it passes, and `report` lists any that weren't. Foreground
   and network return do not cut it short. A 429 without Retry-After, or with an unparsable one,

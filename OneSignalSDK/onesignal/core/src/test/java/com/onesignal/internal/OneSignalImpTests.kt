@@ -1,25 +1,20 @@
 package com.onesignal.internal
 
-import android.content.Context
 import com.onesignal.ErrorCode
-import com.onesignal.LoginData
-import com.onesignal.OneSignalResult
 import com.onesignal.OneSignalUserProfile
+import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
-import io.kotest.assertions.throwables.shouldThrowUnit
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
-import io.mockk.mockk
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import java.lang.reflect.InvocationTargetException
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.CopyOnWriteArrayList
 
 class OneSignalImpTests : FunSpec({
     beforeAny {
@@ -27,53 +22,72 @@ class OneSignalImpTests : FunSpec({
     }
 
     fun markInitialized(os: OneSignalImp) {
-        val initStateField = OneSignalImp::class.java.getDeclaredField("initState")
-        initStateField.isAccessible = true
-        initStateField.set(os, InitState.SUCCESS)
+        os.gate.tryStart()
+        os.gate.complete(InitState.SUCCESS)
     }
 
-    fun setPrivateField(
-        os: OneSignalImp,
-        name: String,
-        value: Any,
-    ) {
-        val field = OneSignalImp::class.java.getDeclaredField(name)
-        field.isAccessible = true
-        field.set(os, value)
-    }
-
-    test("attempting login before initWithContext throws exception") {
-        // Given
+    test("attempting login before initWithContext is ignored without throwing") {
         val os = OneSignalImp()
+        // NONE: otherwise Logging.error calls the unmocked android.util.Log.
+        Logging.logLevel = LogLevel.NONE
 
-        // When
-        val exception =
-            shouldThrowUnit<Exception> {
-                os.login("login-id")
-            }
+        os.login("login-id")
+        os.login("")
+        os.login(null)
+        os.updateUserJwt(null, "token")
 
-        // Then
-        exception.message shouldBe "Must call 'initWithContext' before 'login'"
+        os.isInitialized shouldBe false
     }
 
-    test("login with empty externalId before init still throws") {
+    test("a null JWT token is logged and ignored instead of throwing") {
         val os = OneSignalImp()
+        // The suspend overload logs from an IO thread.
+        val entries = CopyOnWriteArrayList<String>()
+        val listener = ILogListener { entries.add(it.entry) }
+        Logging.addListener(listener)
+        Logging.logLevel = LogLevel.NONE
+        try {
+            markInitialized(os)
+            os.updateUserJwt("user", null)
+            runBlocking { os.updateUserJwtSuspend("user", null) }
 
-        val exception =
-            shouldThrowUnit<Exception> {
-                os.login("")
-            }
-
-        exception.message shouldBe "Must call 'initWithContext' before 'login'"
+            entries.count { "updateUserJwt: token is null" in it } shouldBe 2
+        } finally {
+            Logging.removeListener(listener)
+        }
     }
 
-    test("login with empty externalId after init does not switch user") {
+    test("a null context or externalId is logged, and the log says the SDK is not initialized") {
+        val os = OneSignalImp()
+        val entries = mutableListOf<String>()
+        val listener = ILogListener { entries.add(it.entry) }
+        Logging.addListener(listener)
+        Logging.logLevel = LogLevel.NONE
+        try {
+            os.initWithContext(null, "app-id") shouldBe false
+            os.login(null)
+            entries.single { "context is null" in it } shouldContain "The SDK is not initialized."
+            entries.single { "login: externalId is null" in it } shouldContain "The SDK is not initialized."
+
+            entries.clear()
+            markInitialized(os)
+            os.login(null)
+            val afterInit = entries.single { "login: externalId is null" in it }
+            afterInit shouldContain "so this call did not run."
+            afterInit shouldNotContain "The SDK is not initialized."
+        } finally {
+            Logging.removeListener(listener)
+        }
+    }
+
+    test("login with a null or empty externalId after init does not switch user") {
         val os = OneSignalImp()
         markInitialized(os)
         // NONE: otherwise Logging.error calls the unmocked android.util.Log.
         Logging.logLevel = LogLevel.NONE
 
         os.login("")
+        os.login(null)
     }
 
     test("login with a null byte in externalId after init does not switch user") {
@@ -90,32 +104,75 @@ class OneSignalImpTests : FunSpec({
         Logging.logLevel = LogLevel.NONE
 
         os.updateUserJwt("", "token")
+        os.updateUserJwt(null, "token")
         os.updateUserJwt("user", "")
     }
 
-    test("attempting logout before initWithContext throws exception") {
-        // Given
+    test("composite login returns NOT_INITIALIZED when init failed") {
         val os = OneSignalImp()
+        Logging.logLevel = LogLevel.NONE
+        os.gate.tryStart()
+        os.gate.complete(InitState.FAILED)
 
-        // When
-        val exception =
-            shouldThrowUnit<Exception> {
-                os.logout()
-            }
+        val result = runBlocking { os.login("user", OneSignalUserProfile()) }
 
-        // Then
-        exception.message shouldBe "Must call 'initWithContext' before 'logout'"
+        result.isSuccess shouldBe false
+        result.error!!.first.code shouldBe ErrorCode.NOT_INITIALIZED
+        result.error!!.first.message shouldBe "'login' ignored: initWithContext failed."
     }
 
-    test("waitForInit returns synchronously without dispatching when initState is SUCCESS") {
+    test("composite login with a null externalId returns INVALID_ARGUMENT") {
         val os = OneSignalImp()
+        Logging.logLevel = LogLevel.NONE
         markInitialized(os)
 
-        val waitForInit = OneSignalImp::class.java.getDeclaredMethod("waitForInit", String::class.java)
-        waitForInit.isAccessible = true
-        waitForInit.invoke(os, null as String?)
+        val result = runBlocking { os.login(null, OneSignalUserProfile()) }
 
-        os.isInitialized shouldBe true
+        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
+        result.error!!.first.message shouldBe "login: externalId is null, so this call did not run."
+    }
+
+    test("composite login rejects a null tag value") {
+        val os = OneSignalImp()
+        Logging.logLevel = LogLevel.NONE
+        @Suppress("UNCHECKED_CAST")
+        val tags = mapOf("level" to null) as Map<String, String>
+
+        val result = runBlocking { os.login("user", OneSignalUserProfile(tags = tags)) }
+
+        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
+        result.error!!.first.message shouldBe "Tag keys must be non-empty and values non-null"
+    }
+
+    test("cancelling composite login while init is in progress rethrows cancellation") {
+        val os = OneSignalImp()
+        Logging.logLevel = LogLevel.NONE
+        os.gate.tryStart()
+        var cancelled = false
+
+        runBlocking {
+            val job =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        os.login("user", OneSignalUserProfile())
+                    } catch (e: CancellationException) {
+                        cancelled = true
+                        throw e
+                    }
+                }
+            job.cancelAndJoin()
+        }
+
+        cancelled shouldBe true
+    }
+
+    test("attempting logout before initWithContext is ignored without throwing") {
+        val os = OneSignalImp()
+        Logging.logLevel = LogLevel.NONE
+
+        os.logout()
+
+        os.isInitialized shouldBe false
     }
 
     test("blockingGet returns synchronously without dispatching when initState is SUCCESS") {
@@ -127,40 +184,6 @@ class OneSignalImpTests : FunSpec({
 
         val getter = { "value" }
         blockingGet.invoke(os, getter) shouldBe "value"
-    }
-
-    test("waitForInit at IN_PROGRESS awaits the completion signal on the caller's event loop") {
-        // The IN_PROGRESS wait uses a dispatcher-less runBlocking so it resumes on the caller's
-        // own event loop off the completion signal alone, rather than depending on a free worker
-        // in a (possibly saturated) IO pool (#1163).
-        val os = OneSignalImp()
-        setPrivateField(os, "initState", InitState.IN_PROGRESS)
-        val deferred = CompletableDeferred<Unit>()
-        setPrivateField(os, "suspendCompletion", deferred)
-
-        val waitForInit = OneSignalImp::class.java.getDeclaredMethod("waitForInit", String::class.java)
-        waitForInit.isAccessible = true
-
-        val failure = arrayOfNulls<Throwable>(1)
-        val finished = CountDownLatch(1)
-        Thread {
-            try {
-                waitForInit.invoke(os, null as String?)
-            } catch (t: InvocationTargetException) {
-                failure[0] = t.targetException
-            } finally {
-                finished.countDown()
-            }
-        }.start()
-
-        // Still parked on the not-yet-completed signal (pre-fix it would throw/finish immediately).
-        finished.await(300, TimeUnit.MILLISECONDS) shouldBe false
-
-        setPrivateField(os, "initState", InitState.SUCCESS)
-        deferred.complete(Unit)
-
-        finished.await(2, TimeUnit.SECONDS) shouldBe true
-        failure[0] shouldBe null
     }
 
     // Comprehensive tests for deprecated properties that should work before and after initialization
@@ -334,133 +357,5 @@ class OneSignalImpTests : FunSpec({
             os.consentGiven shouldBe false
             os.disableGMSMissingPrompt shouldBe true
         }
-    }
-
-    test("waitForInit timeout behavior - this test demonstrates the timeout mechanism") {
-        // This test documents that waitForInit() has timeout protection
-        // In a real scenario, if initWithContext was never called,
-        // waitForInit() would timeout after 30 seconds and log a warning (not throw)
-
-        // Given - a fresh OneSignalImp instance
-        val oneSignalImp = OneSignalImp()
-
-        // The timeout behavior is built into waitUntilInitInternal()
-        // which uses withTimeout() to wait for up to 30 seconds (or 4.8 seconds on main thread)
-        // before logging a warning and proceeding
-
-        // NOTE: We don't test waiting indefinitely here because:
-        // 1. It would make tests hang forever
-        // 2. This test documents the behavior for developers
-
-        oneSignalImp.isInitialized shouldBe false
-    }
-
-    test("waitForInit waits indefinitely until init completes") {
-        // This test verifies that waitUntilInitInternal waits indefinitely
-        // until initialization completes (per PR #2412)
-
-        // Given
-        val oneSignalImp = OneSignalImp()
-
-        // We can verify the wait behavior by checking:
-        // 1. The suspendCompletion (CompletableDeferred) is properly initialized
-        // 2. The initState is NOT_STARTED (which would throw immediately)
-        // 3. The isInitialized property correctly reflects the state
-
-        oneSignalImp.isInitialized shouldBe false
-
-        // In a real scenario where initWithContext is never called:
-        // - waitForInit() would call waitUntilInitInternal()
-        // - waitUntilInitInternal() would check initState == NOT_STARTED and throw immediately
-        // - If initState was IN_PROGRESS, it would wait indefinitely using suspendCompletion.await()
-        // - waitForInit() throws for NOT_STARTED/FAILED states, waits indefinitely for IN_PROGRESS
-
-        // This test documents this behavior without actually waiting indefinitely
-    }
-
-    test("composite login returns NOT_INITIALIZED when init failed") {
-        val os = OneSignalImp()
-        val initFailure = IllegalStateException("OneSignal initWithContext failed.")
-        Logging.logLevel = LogLevel.NONE
-        setPrivateField(os, "initState", InitState.FAILED)
-        setPrivateField(os, "initFailureException", initFailure)
-
-        val result = runBlocking { os.login("user", OneSignalUserProfile()) }
-
-        result.isSuccess shouldBe false
-        result.error!!.first.code shouldBe ErrorCode.NOT_INITIALIZED
-        result.error!!.first.message shouldBe "OneSignal initWithContext failed."
-        result.error!!.cause shouldBe initFailure
-    }
-
-    test("composite login with a null externalId returns INVALID_ARGUMENT instead of throwing") {
-        val os = OneSignalImp()
-        Logging.logLevel = LogLevel.NONE
-        setPrivateField(os, "initState", InitState.SUCCESS)
-
-        val result = runBlocking { os.login(null, OneSignalUserProfile()) }
-
-        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
-        result.error!!.first.message shouldBe "login: externalId is required"
-    }
-
-    test("the login init wait rethrows cancellation instead of reporting NOT_INITIALIZED") {
-        val os = OneSignalImp()
-        Logging.logLevel = LogLevel.NONE
-        setPrivateField(os, "initState", InitState.IN_PROGRESS)
-        setPrivateField(os, "suspendCompletion", CompletableDeferred<Unit>())
-        var outcome: OneSignalResult<LoginData>? = null
-        var cancelled = false
-
-        runBlocking {
-            val job =
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        outcome = os.awaitInitForLogin()
-                    } catch (e: CancellationException) {
-                        cancelled = true
-                        throw e
-                    }
-                }
-            job.cancelAndJoin()
-        }
-
-        cancelled shouldBe true
-        outcome shouldBe null
-    }
-
-    test("composite login rejects a null tag value passed from Java") {
-        val os = OneSignalImp()
-        Logging.logLevel = LogLevel.NONE
-        @Suppress("UNCHECKED_CAST")
-        val tags = mapOf("level" to null) as Map<String, String>
-
-        val result = runBlocking { os.login("user", OneSignalUserProfile(tags = tags)) }
-
-        result.error!!.first.code shouldBe ErrorCode.INVALID_ARGUMENT
-        result.error!!.first.message shouldBe "Tag keys must be non-empty and values non-null"
-    }
-
-    test("a null context or a null appId still crashes the legacy init the way the non-null API did") {
-        val os = OneSignalImp()
-        val context = mockk<Context>(relaxed = true)
-
-        shouldThrowUnit<NullPointerException> { os.initWithContext(null, "appId") }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.initWithContext, parameter context"
-        shouldThrowUnit<NullPointerException> { os.initWithContext(context, null) }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.initWithContext, parameter appId"
-        shouldThrowUnit<NullPointerException> { runBlocking { os.initWithContextSuspend(null, "appId") } }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.initWithContextSuspend, parameter context"
-        shouldThrowUnit<NullPointerException> { runBlocking { os.initWithContext(null) } }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.initWithContext, parameter context"
-        shouldThrowUnit<NullPointerException> { os.login(null) }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.login, parameter externalId"
-        shouldThrowUnit<NullPointerException> { os.updateUserJwt(null, "token") }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.updateUserJwt, parameter externalId"
-        shouldThrowUnit<NullPointerException> { os.updateUserJwt("user", null) }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.updateUserJwt, parameter token"
-        shouldThrowUnit<NullPointerException> { runBlocking { os.updateUserJwtSuspend("user", null) } }.message shouldBe
-            "Parameter specified as non-null is null: method com.onesignal.OneSignal.updateUserJwtSuspend, parameter token"
-        os.isInitialized shouldBe false
     }
 })

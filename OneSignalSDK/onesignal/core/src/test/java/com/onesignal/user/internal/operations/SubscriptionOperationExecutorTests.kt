@@ -527,6 +527,78 @@ class SubscriptionOperationExecutorTests :
             }
         }
 
+        test("update subscription sends the update when a create for the same subscription follows it") {
+            // Given: an SDK before 5.1.36 saved a login with a transfer-subscription, then an update
+            // of that push subscription, and the app was updated before any of it was sent. The
+            // repair of the cached user adds a create-subscription after the saved operations. Once
+            // the login has run, the update starts and the create is in its batch.
+            val mockSubscriptionBackendService = mockk<ISubscriptionBackendService>()
+            coEvery { mockSubscriptionBackendService.updateSubscription(any(), any(), any()) } returns rywData
+
+            val mockSubscriptionsModelStore = mockk<SubscriptionModelStore>()
+            val pushModel =
+                SubscriptionModel().apply {
+                    id = remoteSubscriptionId
+                    address = "pushToken2"
+                }
+            every { mockSubscriptionsModelStore.get(remoteSubscriptionId) } returns pushModel
+
+            val subscriptionOperationExecutor =
+                SubscriptionOperationExecutor(
+                    mockSubscriptionBackendService,
+                    MockHelper.deviceService(),
+                    AndroidMockHelper.applicationService(),
+                    mockSubscriptionsModelStore,
+                    MockHelper.configModelStore(),
+                    mockk<IRebuildUserService>(),
+                    getNewRecordState(),
+                    mockConsistencyManager,
+                    getJwtTokenStore(), getIdentityVerificationService(),
+                )
+
+            val operations =
+                listOf<Operation>(
+                    UpdateSubscriptionOperation(
+                        appId,
+                        remoteOneSignalId,
+                        null,
+                        remoteSubscriptionId,
+                        SubscriptionType.PUSH,
+                        true,
+                        "pushToken2",
+                        SubscriptionStatus.SUBSCRIBED,
+                    ),
+                    CreateSubscriptionOperation(
+                        appId,
+                        remoteOneSignalId,
+                        null,
+                        remoteSubscriptionId,
+                        SubscriptionType.PUSH,
+                        true,
+                        "pushToken2",
+                        SubscriptionStatus.SUBSCRIBED,
+                    ),
+                )
+
+            // When
+            val response = subscriptionOperationExecutor.execute(operations)
+
+            // Then
+            response.result shouldBe ExecutionResult.SUCCESS
+            coVerify(exactly = 1) {
+                mockSubscriptionBackendService.updateSubscription(
+                    appId,
+                    remoteSubscriptionId,
+                    withArg {
+                        it.type shouldBe SubscriptionObjectType.ANDROID_PUSH
+                        it.enabled shouldBe true
+                        it.token shouldBe "pushToken2"
+                        it.notificationTypes shouldBe SubscriptionStatus.SUBSCRIBED.value
+                    },
+                )
+            }
+        }
+
         test("update subscription fails with retry when there is a network condition") {
             // Given
             val mockSubscriptionBackendService = mockk<ISubscriptionBackendService>()

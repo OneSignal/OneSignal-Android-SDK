@@ -5,25 +5,14 @@ import android.content.Context
 import androidx.startup.Initializer
 import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.core.internal.application.IApplicationService
-import com.onesignal.internal.NeverCrashKillSwitch
 
 /**
- * Registers activity lifecycle observation at process start via androidx.startup, before the host
- * app initializes the SDK.
- *
- * Wrapper SDKs (Flutter/React Native/Capacitor/etc.) call `initWithContext` late — after the first
- * activity has already been created/started/resumed — so observing the lifecycle only from `start`
- * misses those early callbacks. Registering here lets [ApplicationService] see the first activity's
- * full lifecycle regardless of when init later happens.
- *
- * This intentionally does NOT initialize the SDK or require an App ID; it only attaches lifecycle
- * observation, starts pure dispatcher warmup, and reads the cached rollout flag. App ID / consent
- * gating remains in the runtime `initWithContext` path.
+ * Attaches activity lifecycle observation at process start, before the host app initializes the SDK.
+ * Does not init the SDK. Late initWithContext still sees the first activity's earlier callbacks.
  */
 class ActivityLifecycleInitializer : Initializer<IApplicationService> {
     override fun create(context: Context): IApplicationService {
         OneSignalDispatchers.prewarm(context)
-        NeverCrashKillSwitch.evaluate(context)
         val applicationService = ApplicationService.getInstance()
         (context.applicationContext as? Application)?.let { application ->
             applicationService.attachToApplication(application)

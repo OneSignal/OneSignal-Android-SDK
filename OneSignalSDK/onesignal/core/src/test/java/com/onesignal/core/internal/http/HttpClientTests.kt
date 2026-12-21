@@ -424,6 +424,18 @@ class HttpClientTests : FunSpec({
         mocks.factory.connections.last().getRequestProperty("Authorization") shouldBe "Bearer the-jwt"
     }
 
+    test("a JWT that can't be sent in a header is treated as a 401") {
+        val mocks = Mocks()
+        mocks.response.status = 200
+        mocks.response.responseBody = "{}"
+
+        val response = mocks.httpClient.post("URL", JSONObject().put("k", "v"), OptionalHeaders(jwt = "abc\u0000def"))
+
+        response.statusCode shouldBe 401
+        response.throwable should beInstanceOf<IllegalArgumentException>()
+        mocks.factory.connections.last().getRequestProperty("Authorization") shouldBe null
+    }
+
     test("Fid-Env header is omitted when the probe returns empty") {
         val mocks = Mocks()
         mocks.fidEnv.value = ""

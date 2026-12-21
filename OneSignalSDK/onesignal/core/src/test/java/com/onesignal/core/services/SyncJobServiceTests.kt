@@ -8,9 +8,9 @@ import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.core.internal.background.IBackgroundManager
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
-import com.onesignal.mocks.ChoiceTestHook
 import com.onesignal.mocks.IOMockHelper
 import com.onesignal.mocks.IOMockHelper.awaitIO
+import com.onesignal.mocks.OneSignalRuntimeHook
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.clearMocks
@@ -53,7 +53,7 @@ class SyncJobServiceTests : FunSpec({
         mockkObject(OneSignal)
         coEvery { fakeOneSignal.initWithContext(any()) } answers { initAnswer() }
         every { (fakeOneSignal as IServiceProvider).getService(IBackgroundManager::class.java) } returns mocks.mockBackgroundManager
-        ChoiceTestHook.publish(fakeOneSignal)
+        OneSignalRuntimeHook.publish(fakeOneSignal)
         every { OneSignal.getService<IBackgroundManager>() } returns mocks.mockBackgroundManager
         // IOMockHelper owns the OneSignalDispatchers object mock (incl. the prewarm() stub) for the
         // whole spec; every onStartJob below calls prewarm(). Clear only its recorded calls so the
@@ -62,7 +62,7 @@ class SyncJobServiceTests : FunSpec({
     }
 
     afterAny {
-        ChoiceTestHook.publish(null)
+        OneSignalRuntimeHook.publish(null)
         // Tear down only the mock this spec owns. OneSignalDispatchers and the ThreadUtils statics
         // are owned by IOMockHelper and torn down in its afterSpec — unmockkAll() here would strip
         // them after the first test and break the remaining ones.

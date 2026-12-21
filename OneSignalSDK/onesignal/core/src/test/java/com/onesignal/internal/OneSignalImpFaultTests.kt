@@ -49,15 +49,15 @@ import kotlin.reflect.KType
 import kotlin.reflect.full.callSuspend
 
 /**
- * Fault injection against [OneSignalImpV2]: each test forces one thing the platform or the app can do to
+ * Fault injection against [OneSignalImp]: each test forces one thing the platform or the app can do to
  * the SDK (a full pool, a re-entrant or throwing listener, a throwing replay, a hammered API) and asserts no throw, no hang.
  */
 @RobolectricTest
-class OneSignalImpV2FaultTests : FunSpec({
+class OneSignalImpFaultTests : FunSpec({
 
-    fun quietOneSignal() = OneSignalImpV2().also { Logging.logLevel = LogLevel.NONE }
+    fun quietOneSignal() = OneSignalImp().also { Logging.logLevel = LogLevel.NONE }
 
-    fun awaitTerminal(os: OneSignalImpV2, timeoutMs: Long = 5_000): InitState {
+    fun awaitTerminal(os: OneSignalImp, timeoutMs: Long = 5_000): InitState {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (os.gate.state == InitState.IN_PROGRESS && System.currentTimeMillis() < deadline) Thread.sleep(10)
         return os.gate.state
@@ -342,7 +342,7 @@ private fun KCallable<*>.awaitsBackend() = name == "loginSuspend" || parameters.
 
 // Every member of every public surface, in a different order per thread, recording anything that throws.
 private fun hammer(
-    os: OneSignalImpV2,
+    os: OneSignalImp,
     seed: Int,
     failures: ConcurrentLinkedQueue<String>,
     onCall: (String) -> Unit,

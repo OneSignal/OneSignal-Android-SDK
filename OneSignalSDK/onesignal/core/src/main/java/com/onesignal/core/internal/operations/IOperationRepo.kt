@@ -57,6 +57,15 @@ interface IOperationRepo {
     suspend fun awaitInitialized()
 
     fun forceExecuteOperations()
+
+    /**
+     * Hands over the user restored from disk at init while its onesignalId is still local. Call it
+     * before the repo starts. If the saved operations hold nothing that can create that user, the
+     * repo puts those operations back when it loads them.
+     *
+     * @param user The cached user as it was at init.
+     */
+    fun setCachedLocalUser(user: CachedLocalUser)
 }
 
 /** Result of [IOperationRepo.enqueueAndAwaitResult]. [metadata] is null when unused. */

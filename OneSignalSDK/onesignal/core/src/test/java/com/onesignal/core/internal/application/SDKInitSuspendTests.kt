@@ -5,14 +5,14 @@ import androidx.test.core.app.ApplicationProvider.getApplicationContext
 import br.com.colman.kotest.android.extensions.robolectric.RobolectricTest
 import com.onesignal.ErrorCode
 import com.onesignal.OneSignalUserProfile
+import com.onesignal.common.threading.DispatcherTestHooks
+import com.onesignal.common.threading.OneSignalDispatchers
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.OneSignalImp
-import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 
 @RobolectricTest
 class SDKInitSuspendTests : FunSpec({
@@ -85,195 +85,105 @@ class SDKInitSuspendTests : FunSpec({
 
     // ===== LOGIN TESTS =====
 
-    test("login suspend method works after initWithContextSuspend") {
-        // Given
-        val context = getApplicationContext<Context>()
-        val os = OneSignalImp()
-        val testExternalId = "testUser123"
-
-        runBlocking {
-            // When
-            val initResult = os.initWithContextSuspend(context, "testAppId")
-            initResult shouldBe true
-
-            // Login with timeout - demonstrates suspend method works correctly
-            try {
-                withTimeout(2000) { // 2 second timeout
-                    os.login(testExternalId)
-                }
-                // If we get here, login completed successfully (unlikely in test env)
-                os.isInitialized shouldBe true
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                // Expected timeout due to operation queue processing in test environment
-                // This proves the suspend method is working correctly
-                os.isInitialized shouldBe true
-                println("Login suspend method works correctly - timed out as expected due to operation queue")
-            }
-        }
-    }
-
-    // Note: Tests for null appId removed since appId is now non-nullable
-
-    test("login suspend method with JWT token") {
-        // Given
-        val context = getApplicationContext<Context>()
-        val os = OneSignalImp()
-        val testExternalId = "testUser789"
-        val jwtToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-
-        runBlocking {
-            // When
-            val initResult = os.initWithContextSuspend(context, "testAppId")
-            initResult shouldBe true
-
-            try {
-                withTimeout(2000) { // 2 second timeout
-                    os.login(testExternalId, jwtToken)
-                }
-                os.isInitialized shouldBe true
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                // Expected timeout due to operation queue processing
-                os.isInitialized shouldBe true
-                println("Login with JWT suspend method works correctly - timed out as expected due to operation queue")
-            }
-        }
-    }
-
-    // ===== LOGOUT TESTS =====
-
-    test("logout suspend method works after initWithContextSuspend") {
-        // Given
+    test("login after initWithContextSuspend switches to the external ID") {
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
         runBlocking {
-            // When
-            val initResult = os.initWithContextSuspend(context, "testAppId")
-            initResult shouldBe true
-
-            // Logout with timeout - demonstrates suspend method works correctly
-            try {
-                withTimeout(2000) { // 2 second timeout
-                    os.logout()
-                }
-                // If we get here, logout completed successfully (unlikely in test env)
-                os.isInitialized shouldBe true
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                // Expected timeout due to operation queue processing in test environment
-                // This proves the suspend method is working correctly
-                os.isInitialized shouldBe true
-                println("Logout suspend method works correctly - timed out as expected due to operation queue")
-            }
+            os.initWithContextSuspend(context, "testAppId") shouldBe true
+            os.login("testUser123")
+            os.user.externalId shouldBe "testUser123"
         }
     }
 
-    // ===== INTEGRATION TESTS =====
-
-    test("multiple login calls work correctly") {
-        // Given
+    test("login with a JWT after initWithContextSuspend switches to the external ID") {
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
         runBlocking {
-            // When
-            val initResult = os.initWithContextSuspend(context, "testAppId")
-            initResult shouldBe true
-
-            try {
-                withTimeout(3000) { // 3 second timeout for multiple operations
-                    os.login("user1")
-                    os.login("user2")
-                    os.login("user3")
-                }
-                os.isInitialized shouldBe true
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                // Expected timeout due to operation queue processing
-                os.isInitialized shouldBe true
-                println("Multiple login calls suspend method works correctly - timed out as expected due to operation queue")
-            }
+            os.initWithContextSuspend(context, "testAppId") shouldBe true
+            os.login("testUser789", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...")
+            os.user.externalId shouldBe "testUser789"
         }
     }
 
-    test("login and logout sequence works correctly") {
-        // Given
+    test("logout after login returns to a device-scoped user") {
         val context = getApplicationContext<Context>()
         val os = OneSignalImp()
 
         runBlocking {
-            // When
-            val initResult = os.initWithContextSuspend(context, "testAppId")
-            initResult shouldBe true
-
-            try {
-                withTimeout(3000) { // 3 second timeout for sequence
-                    os.login("user1")
-                    os.logout()
-                    os.login("user2")
-                }
-                os.isInitialized shouldBe true
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                // Expected timeout due to operation queue processing
-                os.isInitialized shouldBe true
-                println("Login/logout sequence suspend methods work correctly - timed out as expected due to operation queue")
-            }
+            os.initWithContextSuspend(context, "testAppId") shouldBe true
+            os.login("user1")
+            os.logout()
+            os.user.externalId shouldBe ""
         }
     }
 
-    test("login should throw exception when initWithContext is never called") {
-        // Given
+    test("the last of several logins wins") {
+        val context = getApplicationContext<Context>()
+        val os = OneSignalImp()
+
+        runBlocking {
+            os.initWithContextSuspend(context, "testAppId") shouldBe true
+            os.login("user1")
+            os.login("user2")
+            os.login("user3")
+            os.user.externalId shouldBe "user3"
+        }
+    }
+
+    test("login, logout, login ends on the second user") {
+        val context = getApplicationContext<Context>()
+        val os = OneSignalImp()
+
+        runBlocking {
+            os.initWithContextSuspend(context, "testAppId") shouldBe true
+            os.login("user1")
+            os.logout()
+            os.login("user2")
+            os.user.externalId shouldBe "user2"
+        }
+    }
+
+    test("suspend login, logout and updateUserJwt are ignored without throwing when initWithContext is never called") {
         val oneSignalImp = OneSignalImp()
 
-        // When/Then - should throw exception immediately
-        val exception =
-            shouldThrow<IllegalStateException> {
-                oneSignalImp.login("testUser", null)
-            }
-
-        // Should throw immediately because isInitialized is false
-        exception.message shouldBe "Must call 'initWithContext' before 'login'"
-    }
-
-    test("loginSuspend should throw exception when initWithContext is never called") {
-        // Given
-        val oneSignalImp = OneSignalImp()
-
-        // When/Then - should throw exception immediately
         runBlocking {
-            val exception =
-                shouldThrow<IllegalStateException> {
-                    oneSignalImp.loginSuspend("testUser", null)
-                }
-
-            // Should throw immediately because isInitialized is false
-            exception.message shouldBe "Must call 'initWithContext' before 'login'"
+            oneSignalImp.loginSuspend("testUser", null)
+            oneSignalImp.logoutSuspend()
+            oneSignalImp.updateUserJwtSuspend("testUser", "token")
         }
+
+        oneSignalImp.isInitialized shouldBe false
     }
 
     test("composite login returns NOT_INITIALIZED when initWithContext is never called") {
         val oneSignalImp = OneSignalImp()
 
-        runBlocking {
-            val result = oneSignalImp.login("testUser", OneSignalUserProfile())
+        val result = runBlocking { oneSignalImp.login("testUser", OneSignalUserProfile()) }
 
-            result.isSuccess shouldBe false
-            result.error!!.first.code shouldBe ErrorCode.NOT_INITIALIZED
-            result.error!!.first.message shouldBe "Must call 'initWithContext' before 'login'"
-        }
+        result.data shouldBe null
+        result.error!!.first.code shouldBe ErrorCode.NOT_INITIALIZED
     }
 
-    test("logoutSuspend should throw exception when initWithContext is never called") {
-        // Given
+    test("suspend consent accessors work before initWithContext") {
         val oneSignalImp = OneSignalImp()
-
-        // When/Then - should throw exception immediately
-        runBlocking {
-            val exception =
-                shouldThrow<IllegalStateException> {
-                    oneSignalImp.logoutSuspend()
-                }
-
-            // Should throw immediately because isInitialized is false
-            exception.message shouldBe "Must call 'initWithContext' before 'logout'"
+        OneSignalDispatchers.unpublishPoolsForTest()
+        var chosePools = false
+        DispatcherTestHooks.beforePoolChoice = { chosePools = true }
+        try {
+            runBlocking {
+                oneSignalImp.getDisableGMSMissingPrompt() shouldBe false
+                oneSignalImp.setConsentRequired(true)
+                oneSignalImp.setConsentGiven(true)
+                oneSignalImp.setDisableGMSMissingPrompt(true)
+                oneSignalImp.getConsentRequired() shouldBe true
+                oneSignalImp.getConsentGiven() shouldBe true
+                oneSignalImp.getDisableGMSMissingPrompt() shouldBe true
+            }
+            chosePools shouldBe false
+        } finally {
+            DispatcherTestHooks.beforePoolChoice = null
         }
     }
 })
