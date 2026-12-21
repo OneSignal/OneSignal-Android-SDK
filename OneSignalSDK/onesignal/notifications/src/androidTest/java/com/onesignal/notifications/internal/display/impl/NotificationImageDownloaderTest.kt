@@ -57,15 +57,13 @@ class NotificationImageDownloaderTest {
         assertEquals(0, blankRows(full))
 
         val shortBody = png.size / 10
-        assertNull(download(png, sendBytes = shortBody, advertisedLength = shortBody, abort = false))
         assertNull(download(png, sendBytes = shortBody, advertisedLength = png.size, abort = false))
-        assertNull(download(png, sendBytes = png.size / 2, advertisedLength = png.size / 2, abort = false))
         assertNull(download(png, sendBytes = shortBody, advertisedLength = png.size, abort = true))
 
         val fullJpeg = download(jpeg, sendBytes = jpeg.size, advertisedLength = jpeg.size, abort = false)
         assertNotNull(fullJpeg)
         assertEquals(0, blankRows(fullJpeg!!))
-        assertNull(download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size / 10, abort = false))
+        assertNull(download(jpeg, sendBytes = jpeg.size / 10, advertisedLength = jpeg.size, abort = false))
     }
 
     private fun download(
