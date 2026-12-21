@@ -30,7 +30,6 @@ import com.onesignal.notifications.internal.display.ISummaryNotificationDisplaye
 import com.onesignal.notifications.internal.limiting.INotificationLimitManager
 import org.json.JSONObject
 import java.math.BigInteger
-import java.net.URL
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Random
@@ -376,12 +375,7 @@ internal class NotificationDisplayer(
             Logging.debug("Notification background image not downloaded, privacy consent is required and not given")
             return null
         }
-        return try {
-            BitmapFactory.decodeStream(URL(location).openConnection().getInputStream())
-        } catch (t: Throwable) {
-            Logging.warn("Could not download image!", t)
-            null
-        }
+        return NotificationImageDownloader.download(location)
     }
 
     private fun getBitmap(name: String?): Bitmap? {
