@@ -36,7 +36,7 @@ class MisconfiguredIAMManagerTests : FunSpec({
         manager.clearTriggers()
 
         logs.size shouldBe 6
-        logs.all { it.contains("com.onesignal:InAppMessages") } shouldBe true
+        logs.all { it.contains("com.onesignal:in-app-messages") } shouldBe true
     }
 
     test("listener calls do nothing without warning") {

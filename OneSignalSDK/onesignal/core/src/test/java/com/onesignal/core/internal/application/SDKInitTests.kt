@@ -194,7 +194,7 @@ class SDKInitTests : FunSpec({
     test("observers and listeners registered before init are applied once init succeeds") {
         val os = OneSignalImp()
         os.user.addObserver(mockk(relaxed = true))
-        // Core-only test: the in-app messages module is absent, so replaying this throws and must not break init.
+        // Core-only test: the notifications module is absent, so replaying this throws and must not break init.
         os.notifications.addClickListener(mockk(relaxed = true))
 
         os.initWithContext(IsolatedPrefsContext(getApplicationContext()), "appId")

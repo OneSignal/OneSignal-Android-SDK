@@ -44,6 +44,6 @@ internal class MisconfiguredIAMManager : IInAppMessagesManager {
 
     private fun warn() =
         Logging.warn(
-            "Must include gradle module com.onesignal:InAppMessages in order to use in-app messages. This call is ignored.",
+            "Must include gradle module com.onesignal:in-app-messages in order to use in-app messages. This call is ignored.",
         )
 }

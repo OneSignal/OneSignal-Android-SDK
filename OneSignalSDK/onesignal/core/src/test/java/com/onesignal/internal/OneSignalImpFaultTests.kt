@@ -208,7 +208,7 @@ class OneSignalImpFaultTests : FunSpec({
 
     test("held settings survive a failed init and are applied to the real manager when the retry succeeds") {
         // Core tests ship the Misconfigured managers. The location setter throws, proving the held value
-        // reached the real setter and the replay survives it; the IAM setter is a silent no-op.
+        // reached the real setter and the replay survives it; the IAM setter only warns.
         // A previous test can flush its app id back into the shared file after afterAny clears it.
         val base = getApplicationContext<Context>()
         val storeName = "onesignal-fault-held-settings"
@@ -241,6 +241,7 @@ class OneSignalImpFaultTests : FunSpec({
             Logging.removeListener(listener)
         }
         logs.count { it.contains("Replaying 'paused' threw") } shouldBe 0
+        logs.count { it.contains("com.onesignal:in-app-messages") } shouldBe 1
         logs.count { it.contains("Replaying 'isShared' threw") } shouldBe 1
     }
 
@@ -369,7 +370,7 @@ private fun hammer(
             call()
         } catch (t: Throwable) {
             val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-            // The Misconfigured managers throw by design once init succeeds; that is the legacy contract.
+            // The notifications and location Misconfigured managers throw by design once init succeeds.
             if (cause.message?.contains("Must include gradle module") == true) continue
             failures.add("$name threw $cause")
         }
