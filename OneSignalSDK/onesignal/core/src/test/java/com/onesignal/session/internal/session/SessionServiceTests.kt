@@ -746,6 +746,106 @@ class SessionServiceTests : FunSpec({
         mocks.enqueued.size shouldBe 1
     }
 
+    test("returning after the session timeout before the background run ends the session and starts a new one") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.subscribe(mocks.spyCallback)
+        sessionService.onFocus(false)
+        val firstSessionId = sessionModelStore.model.sessionId
+        val firstLocalSessionId = sessionModelStore.model.localSessionId
+        mocks.elapsedRealtime += 750L
+        mocks.currentTime = 2222L
+        sessionService.onUnfocused()
+
+        // When
+        mocks.elapsedRealtime += 44_000L
+        mocks.currentTime += 44_000L
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.sessionId shouldBe firstLocalSessionId
+        end.activeDuration shouldBe 750L
+        end.endTime shouldBe 2222L
+        sessionModelStore.model.isValid shouldBe true
+        sessionModelStore.model.sessionId shouldNotBe firstSessionId
+        sessionModelStore.model.activeDuration shouldBe 0L
+        mocks.enqueued.filterIsInstance<CreateSessionOperation>().last().localSessionId shouldBe
+            sessionModelStore.model.localSessionId
+        verify(exactly = 1) { mocks.spyCallback.onSessionEnded(750L, true) }
+        verify(exactly = 2) { mocks.spyCallback.onSessionStarted() }
+    }
+
+    test("returning after the session timeout ends a legacy session") {
+        // Given
+        val mocks = Mocks()
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.subscribe(mocks.spyCallback)
+        sessionService.onFocus(false)
+        val firstSessionId = sessionModelStore.model.sessionId
+        sessionService.onUnfocused()
+
+        // When
+        mocks.elapsedRealtime += 30_000L
+        sessionService.onFocus(false)
+
+        // Then
+        sessionModelStore.model.sessionId shouldNotBe firstSessionId
+        verify(exactly = 1) { mocks.spyCallback.onSessionEnded(any(), false) }
+        verify(exactly = 2) { mocks.spyCallback.onSessionStarted() }
+    }
+
+    test("returning after the session timeout on the wall clock alone keeps the session") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        val firstSessionId = sessionModelStore.model.sessionId
+        sessionService.onUnfocused()
+
+        // When
+        mocks.elapsedRealtime += 29_999L
+        mocks.passFocusTimeout()
+        sessionService.onFocus(false)
+
+        // Then
+        sessionModelStore.model.sessionId shouldBe firstSessionId
+        mocks.enqueued.filterIsInstance<UpdateSessionOperation>().none { it.isEnd } shouldBe true
+    }
+
+    test("returning after the session timeout while awaiting consent keeps the session") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        val firstSessionId = sessionModelStore.model.sessionId
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.setConsentGiven(false)
+
+        // When
+        mocks.elapsedRealtime += 30_000L
+        mocks.isInForeground = true
+        sessionService.onFocus(false)
+
+        // Then
+        sessionModelStore.model.sessionId shouldBe firstSessionId
+        sessionModelStore.model.isValid shouldBe true
+    }
+
     test("cold start with a persisted valid session enqueues a create for the new session") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
@@ -1582,6 +1682,8 @@ class SessionServiceTests : FunSpec({
     test("heartbeat pauses in the background and is due a full interval of foreground time after the checkpoint") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
+        // Long enough that the time in the background doesn't end the session.
+        mocks.configModelStore.model.sessionFocusTimeout = 3 * HEARTBEAT_MS
         val sessionService = mocks.sessionService
         sessionService.bootstrap()
         sessionService.start()
