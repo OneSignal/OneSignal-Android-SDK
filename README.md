@@ -4,7 +4,9 @@
 
 <h1 align="center">OneSignal Android SDK</h1>
 
-<p align="center">Push notifications and in-app messages for Android apps.</p>
+<p align="center">OneSignal is a customer engagement platform for email, push, SMS, and in-app messages.</p>
+
+<p align="center">This SDK adds OneSignal to your Android app.</p>
 
 #### Installation
 See OneSignal's [Android Native SDK Setup Guide](https://documentation.onesignal.com/docs/android-sdk-setup) for documentation. For Amazon Fire OS devices, see the [Amazon SDK Setup Guide](https://documentation.onesignal.com/docs/en/amazon-sdk-setup).
