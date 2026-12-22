@@ -8,6 +8,7 @@ import com.onesignal.core.internal.http.impl.HTTP_API_METHOD_HEADER_KEY
 import com.onesignal.core.internal.http.impl.HttpClient
 import com.onesignal.core.internal.http.impl.OptionalHeaders
 import com.onesignal.core.internal.time.ITime
+import com.onesignal.debug.ILogListener
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.MockHelper
@@ -16,6 +17,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.should
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
+import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.beInstanceOf
 import io.mockk.every
 import io.mockk.mockk
@@ -24,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 
 class Mocks {
     internal val mockConfigModel = MockHelper.configModelStore()
@@ -380,6 +383,28 @@ class HttpClientTests : FunSpec({
         // Then: the request completed without the mock throwing, and the header actually stuck.
         response.throwable shouldBe null
         mocks.factory.connections.last().getRequestProperty("Authorization") shouldBe "Bearer the-jwt"
+    }
+
+    test("the request log masks the JWT and keeps the other headers") {
+        // Log listeners get every line whatever the log level is, so an app that forwards SDK logs
+        // to a third party would send a live token there.
+        val mocks = Mocks()
+        mocks.response.status = 200
+        mocks.response.responseBody = "{}"
+        val entries = CopyOnWriteArrayList<String>()
+        val listener = ILogListener { entries.add(it.entry) }
+
+        Logging.addListener(listener)
+        try {
+            mocks.httpClient.post("masked-jwt", JSONObject(), OptionalHeaders(jwt = "abc.def.ghi"))
+        } finally {
+            Logging.removeListener(listener)
+        }
+
+        val sent = entries.single { "Request Sent" in it && "masked-jwt" in it }
+        sent shouldContain "Authorization=[<redacted>]"
+        sent shouldContain "Accept=[application/vnd.onesignal.v1+json]"
+        entries.filter { "abc.def.ghi" in it } shouldBe emptyList()
     }
 
     test("a JWT that can't be sent in a header is treated as a 401") {
