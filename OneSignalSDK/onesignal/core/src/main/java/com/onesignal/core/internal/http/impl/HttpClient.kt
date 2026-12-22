@@ -371,7 +371,11 @@ internal class HttpClient(
         jsonBody: JSONObject?,
         headers: Map<String, List<String>>,
     ) {
-        val headersStr = headers.entries.joinToString()
+        // The Authorization value is a live JWT, and app log listeners get this line at any log level.
+        val headersStr =
+            headers.entries.joinToString { (name, value) ->
+                if (name.equals("Authorization", ignoreCase = true)) "$name=[<redacted>]" else "$name=$value"
+            }
         val methodStr = method ?: "GET"
         val bodyStr = if (jsonBody != null) JSONUtils.toUnescapedEUIDString(jsonBody) else null
         Logging.debug("HttpClient: Request Sent = $methodStr $url - Body: $bodyStr - Headers: $headersStr")
