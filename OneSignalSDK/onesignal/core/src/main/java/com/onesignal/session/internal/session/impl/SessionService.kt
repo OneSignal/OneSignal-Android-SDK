@@ -137,8 +137,9 @@ internal class SessionService(
     // Serial IO lane only.
     private var startedWithoutConsent = false
 
-    // Monotonic, so a wall-clock change in the background can't end or keep a session. Only this
-    // process's unfocus matters, since a cold start ends the session anyway. Serial IO lane only.
+    // SessionModel.unfocusTime on the monotonic clock, so a wall-clock change can't affect the timeout
+    // check on focus. Cleared with it, but not saved, since a cold start ends the session anyway.
+    // Serial IO lane only.
     private var unfocusElapsedMs: Long? = null
 
     private val pendingDirectAttributionId = AtomicReference<String?>()
@@ -306,11 +307,10 @@ internal class SessionService(
 
     /**
      * The background run that ends a timed-out session can run late, or not at all while offline.
-     * A pause for consent is checked once consent is given, by [pausedPastTimeout].
+     * While awaiting consent, the check waits until consent is given.
      */
     private fun endIfBackgroundedPastTimeout(focusElapsedMs: Long) {
         val backgroundMs = unfocusElapsedMs?.let { focusElapsedMs - it }
-        unfocusElapsedMs = null
         val timeout = config?.takeUnless { it.isAwaitingConsent }?.sessionFocusTimeout ?: Long.MAX_VALUE
         if (backgroundMs != null && backgroundMs >= timeout && session?.isValid == true) {
             Logging.debug("SessionService: back after ${backgroundMs}ms in the background, ending the session")
@@ -378,7 +378,7 @@ internal class SessionService(
                 val session = this.session?.takeIf { it.isValid && sessionStarts == sessionStartsBeforeRead } ?: return null
                 recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
-                Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
+                Logging.debug("SessionService: Session ended. activeDuration: $activeDuration")
 
                 // Read and reset before clearing isValid: after that, a focus on the serial IO lane can start
                 // the next session and write these fields while this runs on the background thread.
@@ -456,7 +456,10 @@ internal class SessionService(
         endIfBackgroundedPastTimeout(focusElapsedMs)
 
         // Kept while paused for consent, so granting it can tell how long the pause ran.
-        if (config?.isAwaitingConsent != true) session.unfocusTime = null
+        if (config?.isAwaitingConsent != true) {
+            session.unfocusTime = null
+            unfocusElapsedMs = null
+        }
 
         if (!session.isValid || (startedWithoutConsent && config?.isAwaitingConsent != true)) {
             // As the old session was made inactive, we need to create a new session
@@ -493,6 +496,7 @@ internal class SessionService(
         session.focusTime = startTimeMs
         session.focusElapsedRealtime = startElapsedMs
         session.unfocusTime = null
+        unfocusElapsedMs = null
         session.isSplitPending = false
         session.keptLoginOnesignalId = null
         session.onesignalId =

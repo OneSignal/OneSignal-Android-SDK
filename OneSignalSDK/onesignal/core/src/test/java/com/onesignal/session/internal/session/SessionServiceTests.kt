@@ -846,6 +846,134 @@ class SessionServiceTests : FunSpec({
         sessionModelStore.model.isValid shouldBe true
     }
 
+    test("consent revoked and given again in the background still ends the session on a return after the timeout") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        val firstLocalSessionId = sessionModelStore.model.localSessionId
+        mocks.currentTime = 2222L
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.setConsentGiven(false)
+        mocks.isInForeground = true
+        sessionService.onFocus(false)
+        mocks.isInForeground = false
+        sessionService.onUnfocused()
+        mocks.setConsentGiven(true)
+
+        // When
+        mocks.elapsedRealtime += 30_000L
+        mocks.passFocusTimeout()
+        mocks.isInForeground = true
+        sessionService.onFocus(false)
+
+        // Then
+        val end = mocks.enqueued.filterIsInstance<UpdateSessionOperation>().single { it.isEnd }
+        end.sessionId shouldBe firstLocalSessionId
+        end.endTime shouldBe 2222L
+        sessionModelStore.model.localSessionId shouldNotBe firstLocalSessionId
+    }
+
+    test("a session that started without consent isn't ended by the previous session's time in the background") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.subscribe(mocks.spyCallback)
+        sessionService.onFocus(false)
+        sessionService.onUnfocused()
+        mocks.isInForeground = false
+        mocks.setConsentGiven(false)
+        mocks.elapsedRealtime += 30_000L
+        mocks.passFocusTimeout()
+        sessionService.backgroundRun()
+        mocks.isInForeground = true
+        sessionService.onFocus(false)
+
+        // When
+        mocks.setConsentGiven(true)
+
+        // Then
+        verify(exactly = 1) { mocks.spyCallback.onSessionEnded(any(), any()) }
+        verify(exactly = 3) { mocks.spyCallback.onSessionStarted() }
+    }
+
+    test("returning after the background run ended the session doesn't end it again") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        mocks.sessionModelStore { it.isValid = false }
+        sessionService.subscribe(mocks.spyCallback)
+        sessionService.onFocus(false)
+        sessionService.onUnfocused()
+        mocks.elapsedRealtime += 30_000L
+        mocks.passFocusTimeout()
+        sessionService.backgroundRun()
+
+        // When
+        sessionService.onFocus(false)
+
+        // Then
+        mocks.enqueued.filterIsInstance<UpdateSessionOperation>().count { it.isEnd } shouldBe 1
+        verify(exactly = 1) { mocks.spyCallback.onSessionEnded(any(), true) }
+        verify(exactly = 2) { mocks.spyCallback.onSessionStarted() }
+    }
+
+    test("returning after the session timeout with a split pending sends no second end") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true)
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.subscribe(mocks.spyCallback)
+        sessionService.onFocus(false)
+        sessionService.onUnfocused()
+        mocks.switchUser("onesignal-id-b", "external-id-b")
+        mocks.enqueued.clear()
+
+        // When
+        mocks.elapsedRealtime += 30_000L
+        sessionService.onFocus(false)
+
+        // Then
+        (mocks.enqueued.single() as CreateSessionOperation).onesignalId shouldBe "onesignal-id-b"
+        sessionModelStore.model.isSplitPending shouldBe false
+        verify(exactly = 1) { mocks.spyCallback.onSessionEnded(any(), true) }
+        verify(exactly = 2) { mocks.spyCallback.onSessionStarted() }
+    }
+
+    test("returning after the session timeout drops a create that can't be sent and holds the next one") {
+        // Given
+        val mocks = Mocks(sessionsApiEnabled = true, externalId = null)
+        mocks.identityModelStore.model.onesignalId = "local-user"
+        mocks.configModelStore.model.useIdentityVerification = JwtRequirement.REQUIRED
+        val sessionService = mocks.sessionService
+        sessionService.bootstrap()
+        sessionService.start()
+        val sessionModelStore = mocks.sessionModelStore { it.isValid = false }
+        sessionService.onFocus(false)
+        val firstLocalSessionId = sessionModelStore.model.localSessionId
+        sessionService.onUnfocused()
+
+        // When
+        mocks.elapsedRealtime += 30_000L
+        sessionService.onFocus(false)
+
+        // Then
+        mocks.enqueued shouldBe emptyList()
+        sessionModelStore.model.localSessionId shouldNotBe firstLocalSessionId
+        sessionModelStore.model.isCreateHeld shouldBe true
+    }
+
     test("cold start with a persisted valid session enqueues a create for the new session") {
         // Given
         val mocks = Mocks(sessionsApiEnabled = true)
