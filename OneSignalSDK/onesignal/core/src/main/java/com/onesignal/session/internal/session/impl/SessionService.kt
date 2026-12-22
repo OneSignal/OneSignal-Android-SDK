@@ -56,6 +56,7 @@ import kotlin.reflect.KMutableProperty1
  * some amount of time after losing focus.
  *
  * The time threshold for a session to expire is a configuration option: [ConfigModel.sessionFocusTimeout].
+ * A focus after that long in the background also ends the session, since the background run can be late.
  *
  * While focused, a session that [SessionModel.usesSessionsApi] reports its duration every
  * [ConfigModel.sessionHeartbeatInterval] of active time, so the server keeps it open and a crash loses little duration.
@@ -135,6 +136,11 @@ internal class SessionService(
 
     // Serial IO lane only.
     private var startedWithoutConsent = false
+
+    // SessionModel.unfocusTime on the monotonic clock, so a wall-clock change can't affect the timeout
+    // check on focus. Cleared with it, but not saved, since a cold start ends the session anyway.
+    // Serial IO lane only.
+    private var unfocusElapsedMs: Long? = null
 
     private val pendingDirectAttributionId = AtomicReference<String?>()
 
@@ -299,6 +305,19 @@ internal class SessionService(
         }
     }
 
+    /**
+     * The background run that ends a timed-out session can run late, or not at all while offline.
+     * While awaiting consent, the check waits until consent is given.
+     */
+    private fun endIfBackgroundedPastTimeout(focusElapsedMs: Long) {
+        val backgroundMs = unfocusElapsedMs?.let { focusElapsedMs - it }
+        val timeout = config?.takeUnless { it.isAwaitingConsent }?.sessionFocusTimeout ?: Long.MAX_VALUE
+        if (backgroundMs != null && backgroundMs >= timeout && session?.isValid == true) {
+            Logging.debug("SessionService: back after ${backgroundMs}ms in the background, ending the session")
+            endSession()?.let { operationRepo.enqueue(it) }
+        }
+    }
+
     /** Like a return from the background, a pause this long starts the next session. */
     private fun pausedPastTimeout(nowMs: Long): Boolean {
         val unfocusTime = session?.takeIf { it.isValid && !startedWithoutConsent }?.unfocusTime
@@ -359,7 +378,7 @@ internal class SessionService(
                 val session = this.session?.takeIf { it.isValid && sessionStarts == sessionStartsBeforeRead } ?: return null
                 recordKilledFocus(session, killedFocusExits)
                 val activeDuration = session.activeDuration
-                Logging.debug("SessionService.backgroundRun: Session ended. activeDuration: $activeDuration")
+                Logging.debug("SessionService: Session ended. activeDuration: $activeDuration")
 
                 // Read and reset before clearing isValid: after that, a focus on the serial IO lane can start
                 // the next session and write these fields while this runs on the background thread.
@@ -434,8 +453,13 @@ internal class SessionService(
             endSession()?.let { operationRepo.enqueue(it) }
         }
 
+        endIfBackgroundedPastTimeout(focusElapsedMs)
+
         // Kept while paused for consent, so granting it can tell how long the pause ran.
-        if (config?.isAwaitingConsent != true) session.unfocusTime = null
+        if (config?.isAwaitingConsent != true) {
+            session.unfocusTime = null
+            unfocusElapsedMs = null
+        }
 
         if (!session.isValid || (startedWithoutConsent && config?.isAwaitingConsent != true)) {
             // As the old session was made inactive, we need to create a new session
@@ -472,6 +496,7 @@ internal class SessionService(
         session.focusTime = startTimeMs
         session.focusElapsedRealtime = startElapsedMs
         session.unfocusTime = null
+        unfocusElapsedMs = null
         session.isSplitPending = false
         session.keptLoginOnesignalId = null
         session.onesignalId =
@@ -726,6 +751,7 @@ internal class SessionService(
             }
         session.activeDuration += dt
         session.unfocusTime = unfocusTimeMs
+        this.unfocusElapsedMs = unfocusElapsedMs
         session.lastHeartbeatTime = null
         session.lastHeartbeatWallTime = null
         Logging.log(LogLevel.DEBUG, "SessionService.onUnfocused adding time $dt for total: ${session.activeDuration}")
