@@ -113,7 +113,15 @@ apiValidation {
 allprojects {
     repositories {
         google()
-        mavenCentral()
+        mavenCentral {
+            // Version ranges are looked up in every repository, so an error from this one fails the
+            // build even for groups that only Google's repository has.
+            content {
+                excludeGroupByRegex 'androidx\\..*'
+                excludeGroup 'com.google.android.gms'
+                excludeGroup 'com.google.firebase'
+            }
+        }
         flatDir {
             dirs 'libs'
         }
