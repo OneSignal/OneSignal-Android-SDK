@@ -3,6 +3,7 @@ package com.onesignal.user.internal.operations
 import com.onesignal.common.TimeUtils
 import com.onesignal.common.exceptions.BackendException
 import com.onesignal.common.modeling.ModelChangeTags
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.operations.ExecutionResult
 import com.onesignal.core.internal.operations.IOperationRepo
 import com.onesignal.core.internal.operations.Operation
@@ -786,5 +787,174 @@ class RefreshUserOperationExecutorTests : FunSpec({
         val corrective = enqueued.filterIsInstance<UpdateSubscriptionOperation>().last()
         corrective.enabled shouldBe false
         corrective.status shouldBe SubscriptionStatus.UNSUBSCRIBE
+    }
+
+    class LostPushModelHarness(
+        val executor: RefreshUserOperationExecutor,
+        val subscriptionModelStore: SubscriptionModelStore,
+        val configModelStore: ConfigModelStore,
+    ) {
+        val pushModel get() = subscriptionModelStore.list().single { it.type == SubscriptionType.PUSH }
+    }
+
+    /** The config names [existingSubscriptionId1], but the store only has [replacement], if anything. */
+    fun buildLostPushModelHarness(
+        serverPush: SubscriptionObject?,
+        replacement: SubscriptionModel?,
+    ): LostPushModelHarness {
+        val mockUserBackendService = mockk<IUserBackendService>()
+        coEvery { mockUserBackendService.getUser(appId, IdentityConstants.ONESIGNAL_ID, remoteOneSignalId) } returns
+            CreateUserResponse(
+                mapOf(IdentityConstants.ONESIGNAL_ID to remoteOneSignalId),
+                PropertiesObject(),
+                listOfNotNull(serverPush),
+            )
+        val identityModelStore = MockHelper.identityModelStore { it.onesignalId = remoteOneSignalId }
+        every { identityModelStore.replace(any(), any()) } just runs
+        val propertiesModelStore = MockHelper.propertiesModelStore()
+        every { propertiesModelStore.replace(any(), any()) } just runs
+        val subscriptionModelStore = SubscriptionModelStore(MockPreferencesService())
+        replacement?.let { subscriptionModelStore.add(it, ModelChangeTags.NO_PROPOGATE) }
+        val configModelStore = MockHelper.configModelStore { it.pushSubscriptionId = existingSubscriptionId1 }
+
+        val executor =
+            RefreshUserOperationExecutor(
+                mockUserBackendService,
+                identityModelStore,
+                propertiesModelStore,
+                subscriptionModelStore,
+                configModelStore,
+                mockk<IRebuildUserService>(),
+                getNewRecordState(),
+                getJwtTokenStore(), getIdentityVerificationService(),
+            )
+        return LostPushModelHarness(executor, subscriptionModelStore, configModelStore)
+    }
+
+    fun serverPush(notificationTypes: Int) =
+        SubscriptionObject(
+            existingSubscriptionId1,
+            SubscriptionObjectType.ANDROID_PUSH,
+            enabled = notificationTypes > 0,
+            notificationTypes = notificationTypes,
+            token = onDevicePushToken,
+        )
+
+    fun replacementPush(
+        id: String = "local-replacement",
+        address: String = onDevicePushToken,
+        status: SubscriptionStatus = SubscriptionStatus.SUBSCRIBED,
+    ) = SubscriptionModel().apply {
+        this.id = id
+        type = SubscriptionType.PUSH
+        optedIn = true
+        this.address = address
+        this.status = status
+    }
+
+    val refreshOperations = listOf<Operation>(RefreshUserOperation(appId, remoteOneSignalId, null))
+
+    test("lost push model: a local replacement takes over the server's subscription") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(1), replacementPush())
+
+        val response = harness.executor.execute(refreshOperations)
+
+        response.result shouldBe ExecutionResult.SUCCESS
+        response.operations shouldBe null
+        harness.pushModel.id shouldBe existingSubscriptionId1
+        harness.pushModel.optedIn shouldBe true
+        harness.configModelStore.model.pushSubscriptionId shouldBe existingSubscriptionId1
+    }
+
+    test("lost push model: is rebuilt from the server when there is no replacement") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(1), null)
+
+        val response = harness.executor.execute(refreshOperations)
+
+        response.operations shouldBe null
+        harness.pushModel.id shouldBe existingSubscriptionId1
+        harness.pushModel.address shouldBe onDevicePushToken
+        harness.pushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
+    }
+
+    test("lost push model: an opt-out on the server is kept") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(SubscriptionStatus.UNSUBSCRIBE.value), replacementPush())
+
+        val response = harness.executor.execute(refreshOperations)
+
+        response.operations shouldBe null
+        harness.pushModel.id shouldBe existingSubscriptionId1
+        harness.pushModel.optedIn shouldBe false
+        harness.pushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
+    }
+
+    test("lost push model: a remote disable on the server is kept") {
+        Logging.logLevel = LogLevel.NONE
+        val remoteDisable = SubscriptionStatus.DISABLED_FROM_REST_API.value
+        val harness = buildLostPushModelHarness(serverPush(remoteDisable), replacementPush())
+
+        val response = harness.executor.execute(refreshOperations)
+
+        response.operations shouldBe null
+        harness.pushModel.optedIn shouldBe true
+        harness.pushModel.remoteDisabledReason shouldBe remoteDisable
+    }
+
+    test("lost push model: a token the server does not have yet is sent") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(1), replacementPush(address = "new-token"))
+
+        val response = harness.executor.execute(refreshOperations)
+
+        val update = response.operations!!.single() as UpdateSubscriptionOperation
+        update.subscriptionId shouldBe existingSubscriptionId1
+        update.address shouldBe "new-token"
+        update.enabled shouldBe true
+    }
+
+    test("lost push model: a revoked permission is sent") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(1), replacementPush(status = SubscriptionStatus.NO_PERMISSION))
+
+        val response = harness.executor.execute(refreshOperations)
+
+        val update = response.operations!!.single() as UpdateSubscriptionOperation
+        update.enabled shouldBe false
+        update.status shouldBe SubscriptionStatus.NO_PERMISSION
+    }
+
+    test("lost push model: a failed token fetch does not disable the server's subscription") {
+        Logging.logLevel = LogLevel.NONE
+        val replacement = replacementPush(address = "", status = SubscriptionStatus.FIREBASE_FCM_INIT_ERROR)
+        val harness = buildLostPushModelHarness(serverPush(1), replacement)
+
+        val response = harness.executor.execute(refreshOperations)
+
+        response.operations shouldBe null
+        harness.pushModel.address shouldBe onDevicePushToken
+        harness.pushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
+    }
+
+    test("lost push model: the config follows the replacement when the server has no such subscription") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(null, replacementPush())
+
+        harness.executor.execute(refreshOperations)
+
+        harness.pushModel.id shouldBe "local-replacement"
+        harness.configModelStore.model.pushSubscriptionId shouldBe "local-replacement"
+    }
+
+    test("lost push model: the config follows a replacement the server already created") {
+        Logging.logLevel = LogLevel.NONE
+        val harness = buildLostPushModelHarness(serverPush(1), replacementPush(id = remoteSubscriptionId1))
+
+        harness.executor.execute(refreshOperations)
+
+        harness.pushModel.id shouldBe remoteSubscriptionId1
+        harness.configModelStore.model.pushSubscriptionId shouldBe remoteSubscriptionId1
     }
 })
