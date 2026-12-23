@@ -1,5 +1,6 @@
 package com.onesignal.user.internal.operations.impl.executors
 
+import com.onesignal.common.IDManager
 import com.onesignal.common.NetworkUtils
 import com.onesignal.common.TimeUtils
 import com.onesignal.common.exceptions.BackendException
@@ -101,6 +102,8 @@ internal class RefreshUserOperationExecutor(
             // No longer hydrate timezone from remote, set locally
             propertiesModel.timezone = TimeUtils.getTimeZoneId()
 
+            val recoveredPushModel = recoverLostPushModel(response.subscriptions)
+
             // Retrieve the push subscription ID from the backend configuration model store. Used
             // both for re-attaching the locally-cached push model below and for the push
             // self-heal divergence check inside the loop.
@@ -152,7 +155,8 @@ internal class RefreshUserOperationExecutor(
                     // re-assert local truth via PATCH. "Device is the source of truth" is the
                     // existing policy for push; this just enforces it across the wire when the
                     // server has drifted out of sync.
-                    pushSelfHealOperationForStuckSubscription = buildPushSelfHealOperationForStuckSubscription(op, subscription, pushSubscriptionIdFromConfig)
+                    pushSelfHealOperationForStuckSubscription =
+                        buildPushSelfHealOperationForStuckSubscription(op, subscription, pushSubscriptionIdFromConfig, recoveredPushModel)
                 }
             }
 
@@ -204,9 +208,93 @@ internal class RefreshUserOperationExecutor(
     }
 
     /**
+     * Restores the link between the config's push subscription id and the model store when the
+     * store has no model for that id, which is what a process killed mid-write can leave behind.
+     * Without it the refresh would drop any replacement push model on every launch.
+     *
+     * If the server still has the subscription, the replacement model (or a new one) takes over its
+     * id. Otherwise the replacement is all there is, so the config is pointed at it.
+     *
+     * @return true when a model now stands in for the server's subscription.
+     */
+    private fun recoverLostPushModel(serverSubscriptions: List<SubscriptionObject>): Boolean {
+        val configId = _configModelStore.model.pushSubscriptionId
+        if (configId == null || _subscriptionsModelStore.get(configId) != null) return false
+
+        val replacement = _subscriptionsModelStore.list().firstOrNull { it.type == SubscriptionType.PUSH }
+        val serverSubscription =
+            serverSubscriptions.firstOrNull {
+                it.id == configId && it.type != SubscriptionObjectType.EMAIL && it.type != SubscriptionObjectType.SMS
+            }
+
+        val canUseServerId = serverSubscription != null && (replacement == null || IDManager.isLocalId(replacement.id))
+        if (serverSubscription != null && canUseServerId) {
+            Logging.warn("RefreshUserOperationExecutor: push subscription $configId has no local model. Restoring it from the server.")
+            if (replacement != null) {
+                adoptServerSubscription(replacement, serverSubscription, configId)
+            } else {
+                _subscriptionsModelStore.add(pushModelFromServer(serverSubscription, configId), ModelChangeTags.HYDRATE)
+            }
+        } else if (replacement != null) {
+            Logging.warn("RefreshUserOperationExecutor: push subscription $configId has no local model. Using ${replacement.id} instead.")
+            _configModelStore.model.pushSubscriptionId = replacement.id
+        }
+        return canUseServerId
+    }
+
+    /**
+     * The replacement has the current token and permission, but the user's opt-out was lost with
+     * the original model, so an opt-out on the server is kept.
+     */
+    private fun adoptServerSubscription(
+        replacement: SubscriptionModel,
+        serverSubscription: SubscriptionObject,
+        subscriptionId: String,
+    ) {
+        val fromServer = pushModelFromServer(serverSubscription, subscriptionId)
+        if (!fromServer.optedIn) {
+            replacement.setBooleanProperty(SubscriptionModel::optedIn.name, false, ModelChangeTags.HYDRATE)
+        }
+        if (replacement.address.isEmpty()) {
+            if (replacement.status.isRetryableTokenError) {
+                replacement.setEnumProperty(SubscriptionModel::status.name, fromServer.status, ModelChangeTags.HYDRATE)
+            }
+            replacement.setStringProperty(SubscriptionModel::address.name, fromServer.address, ModelChangeTags.HYDRATE)
+        }
+        replacement.setStringProperty(SubscriptionModel::id.name, subscriptionId, ModelChangeTags.HYDRATE)
+    }
+
+    private fun pushModelFromServer(
+        serverSubscription: SubscriptionObject,
+        subscriptionId: String,
+    ): SubscriptionModel {
+        val serverStatus =
+            SubscriptionStatus.fromNotificationTypes(
+                serverSubscription.notificationTypes ?: SubscriptionStatus.SUBSCRIBED.value,
+            )
+        val isOptedOut = serverStatus == SubscriptionStatus.UNSUBSCRIBE
+        // The model's status is the device-level one, which neither an opt-out nor a remote disable changes.
+        val isDeviceStatus = !isOptedOut && !SubscriptionStatus.isRemoteDisable(serverStatus.value)
+        return SubscriptionModel().apply {
+            id = subscriptionId
+            type = SubscriptionType.PUSH
+            optedIn = !isOptedOut
+            address = serverSubscription.token ?: ""
+            status = if (isDeviceStatus) serverStatus else SubscriptionStatus.SUBSCRIBED
+            sdk = serverSubscription.sdk ?: ""
+            deviceOS = serverSubscription.deviceOS ?: ""
+            carrier = serverSubscription.carrier ?: ""
+            appVersion = serverSubscription.appVersion ?: ""
+        }
+    }
+
+    /**
      * Push self-heal builder. Returns an [UpdateSubscriptionOperation] iff the cached push
      * subscription model resolves to enabled-and-opted-in but the server response recorded
      * the same id as disabled. Returns null otherwise (no divergence — no-op).
+     *
+     * A model that was just recovered ([wasRecovered]) never sent its own token or permission for
+     * this id, so for it any difference from the server counts.
      *
      * Caller has already verified that [serverSubscription.id] matches the cached
      * `pushSubscriptionId`, so this method only inspects the local model + server flags.
@@ -215,6 +303,7 @@ internal class RefreshUserOperationExecutor(
         op: RefreshUserOperation,
         serverSubscription: SubscriptionObject,
         pushSubscriptionId: String,
+        wasRecovered: Boolean,
     ): UpdateSubscriptionOperation? {
         val cachedPushSubscriptionModel = _subscriptionsModelStore.get(pushSubscriptionId)
         if (cachedPushSubscriptionModel == null || cachedPushSubscriptionModel.type != SubscriptionType.PUSH) {
@@ -226,13 +315,16 @@ internal class RefreshUserOperationExecutor(
         // A remote disable is deliberate suppression, not the stuck-subscription drift this
         // self-heal exists for; leave it in place.
         val serverDisabledRemotely = SubscriptionStatus.isRemoteDisable(serverSubscription.notificationTypes)
-        val divergent = localEnabled && !serverEnabled && !serverDisabledRemotely
+        val differsAfterRecovery =
+            wasRecovered &&
+                (localEnabled != serverEnabled || cachedPushSubscriptionModel.address != (serverSubscription.token ?: ""))
+        val divergent = !serverDisabledRemotely && ((localEnabled && !serverEnabled) || differsAfterRecovery)
 
         return if (divergent) {
             Logging.info(
                 "RefreshUserOperationExecutor: push subscription $pushSubscriptionId diverged from server " +
                     "(server enabled=${serverSubscription.enabled} notificationTypes=${serverSubscription.notificationTypes}; " +
-                    "local opted-in and SUBSCRIBED). Enqueuing follow-up update-subscription op to re-assert local " +
+                    "local enabled=$localEnabled status=$localStatus). Enqueuing follow-up update-subscription op to re-assert local " +
                     "truth via PATCH /subscriptions/{id}.",
             )
             UpdateSubscriptionOperation(

@@ -100,13 +100,7 @@ private class Mocks {
         every { mockSubscriptionStore.clear(any()) } answers {
             synchronized(subscriptionList) { subscriptionList.clear() }
         }
-        every { mockSubscriptionStore.replaceAll(any<List<SubscriptionModel>>()) } answers {
-            synchronized(subscriptionList) {
-                subscriptionList.clear()
-                subscriptionList.addAll(firstArg())
-            }
-        }
-        every { mockSubscriptionStore.replaceAll(any<List<SubscriptionModel>>(), any()) } answers {
+        every { mockSubscriptionStore.replaceAll(any<List<SubscriptionModel>>(), any(), any()) } answers {
             synchronized(subscriptionList) {
                 subscriptionList.clear()
                 subscriptionList.addAll(firstArg())
@@ -210,10 +204,12 @@ class UserSwitcherTests : FunSpec({
 
         // Then - verify basic user creation flow
         verify(atLeast = 1) { mocks.mockIdManager.createLocalId() }
-        verify(exactly = 1) { mocks.subscriptionModelStore!!.clear(ModelChangeTags.NO_PROPOGATE) }
+        verify(exactly = 0) { mocks.subscriptionModelStore!!.clear(any()) }
         verify(exactly = 1) { mocks.identityModelStore!!.replace(any()) }
         verify(exactly = 1) { mocks.propertiesModelStore!!.replace(any()) }
-        verify(exactly = 1) { mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>()) }
+        verify(exactly = 1) {
+            mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>(), ModelChangeTags.NO_PROPOGATE, ModelChangeTags.NORMAL)
+        }
     }
 
     test("createAndSwitchToNewUser with modify lambda applies modifications") {
@@ -240,8 +236,9 @@ class UserSwitcherTests : FunSpec({
         userSwitcher.createAndSwitchToNewUser(suppressBackendOperation = true)
 
         // Then - should use NO_PROPOGATE tag for subscription updates
-        verify(exactly = 1) { mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>(), ModelChangeTags.NO_PROPOGATE) }
-        verify(exactly = 0) { mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>()) }
+        verify(exactly = 1) {
+            mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>(), ModelChangeTags.NO_PROPOGATE, ModelChangeTags.NO_PROPOGATE)
+        }
     }
 
     test("createAndSwitchToNewUser preserves existing subscription data") {
@@ -256,7 +253,45 @@ class UserSwitcherTests : FunSpec({
 
         // Then - new subscription should be created and model stores updated
         verify(exactly = 1) { mocks.subscriptionModelStore!!.list() }
-        verify(exactly = 1) { mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>()) }
+        verify(exactly = 1) {
+            mocks.subscriptionModelStore!!.replaceAll(any<List<SubscriptionModel>>(), ModelChangeTags.NO_PROPOGATE, ModelChangeTags.NORMAL)
+        }
+    }
+
+    test("createAndSwitchToNewUser moves the config's push subscription when the store lost its model") {
+        // Given
+        val mocks = Mocks()
+        val userSwitcher = mocks.createUserSwitcher()
+
+        // When
+        userSwitcher.createAndSwitchToNewUser()
+
+        // Then
+        mocks.subscriptionModelStore!!.list().single().id shouldBe mocks.testSubscriptionId
+        verify { mocks.mockConfigModel.pushSubscriptionId = mocks.testSubscriptionId }
+    }
+
+    test("createAndSwitchToNewUser gives a replacement push model the config's push subscription id") {
+        // Given
+        val mocks = Mocks()
+        every { mocks.mockIdManager.isLocalId(any()) } answers { firstArg<String>().startsWith("local-") }
+        val userSwitcher = mocks.createUserSwitcher()
+        val replacement =
+            mocks.createExistingSubscription().apply {
+                id = "local-replacement"
+                optedIn = true
+                status = SubscriptionStatus.SUBSCRIBED
+            }
+        mocks.subscriptionModelStore!!.add(replacement, ModelChangeTags.NO_PROPOGATE)
+
+        // When
+        userSwitcher.createAndSwitchToNewUser()
+
+        // Then
+        val newPushModel = mocks.subscriptionModelStore!!.list().single()
+        newPushModel.id shouldBe mocks.testSubscriptionId
+        newPushModel.address shouldBe "existing-token"
+        newPushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
     }
 
     test("createPushSubscriptionFromLegacySync creates subscription from legacy data") {

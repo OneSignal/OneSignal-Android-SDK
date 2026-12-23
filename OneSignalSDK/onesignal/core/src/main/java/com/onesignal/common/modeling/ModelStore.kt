@@ -100,13 +100,37 @@ abstract class ModelStore<TModel>(
     override fun replaceAll(
         models: List<TModel>,
         tag: String,
-    ) {
-        synchronized(models) {
-            clear(tag)
+    ) = replaceAll(models, removedTag = tag, addedTag = tag)
 
-            for (model in models) {
-                add(model, tag)
-            }
+    /**
+     * Replaces all models, with separate tags for the removed and the added models.
+     *
+     * The store is persisted once, with the new models in place. Preferences are written in the
+     * background, so a persisted intermediate empty list could be what is left on disk if the
+     * process is killed.
+     */
+    open fun replaceAll(
+        models: List<TModel>,
+        removedTag: String,
+        addedTag: String,
+    ) {
+        val newModels = models.associateBy { it.id }.values.toList()
+        val oldModels: List<TModel>
+        synchronized(this.models) {
+            oldModels = this.models.toList()
+            oldModels.forEach { it.unsubscribe(this) }
+
+            this.models.clear()
+            this.models.addAll(newModels)
+            newModels.forEach { it.subscribe(this) }
+
+            persist()
+        }
+        for (item in oldModels) {
+            changeSubscription.fire { it.onModelRemoved(item, removedTag) }
+        }
+        for (item in newModels) {
+            changeSubscription.fire { it.onModelAdded(item, addedTag) }
         }
     }
 
