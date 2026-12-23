@@ -1,6 +1,9 @@
 package com.onesignal.user.internal.subscriptions
 
 import com.onesignal.common.PIIHasher
+import com.onesignal.common.modeling.IModelStoreChangeHandler
+import com.onesignal.common.modeling.ModelChangeTags
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.preferences.IPreferencesService
 import com.onesignal.core.internal.preferences.PreferenceOneSignalKeys
 import com.onesignal.core.internal.preferences.PreferenceStores
@@ -8,6 +11,10 @@ import com.onesignal.mocks.MockPreferencesService
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldMatch
+import io.mockk.every
+import io.mockk.just
+import io.mockk.runs
+import io.mockk.spyk
 import org.json.JSONArray
 
 class SubscriptionModelStoreTests : FunSpec({
@@ -120,5 +127,83 @@ class SubscriptionModelStoreTests : FunSpec({
         pushJson.getString("address") shouldBe "fcm-token-abc123"
         emailJson.getString("address") shouldBe PIIHasher.hash("user@example.com")
         emailJson.getString("address") shouldMatch Regex("^[a-f0-9]{64}$")
+    }
+
+    test("replaceAll never persists a list without the push model") {
+        // Given
+        val persisted = mutableListOf<String?>()
+        val prefs = spyk(MockPreferencesService())
+        val store = SubscriptionModelStore(prefs)
+        val pushModel =
+            SubscriptionModel().apply {
+                id = "push1"
+                type = SubscriptionType.PUSH
+                address = "token"
+            }
+        store.add(pushModel)
+        every { prefs.saveString(any(), any(), captureNullable(persisted)) } just runs
+
+        // When
+        val emailModel =
+            SubscriptionModel().apply {
+                id = "email1"
+                type = SubscriptionType.EMAIL
+                address = "user@example.com"
+            }
+        store.replaceAll(listOf(emailModel, pushModel), ModelChangeTags.NO_PROPOGATE)
+
+        // Then
+        persisted.size shouldBe 1
+        val json = JSONArray(persisted.single()!!)
+        (0 until json.length()).map { json.getJSONObject(it).getString("id") } shouldBe listOf("email1", "push1")
+    }
+
+    test("replaceAll reports removed and added models with their own tags") {
+        // Given
+        val store = SubscriptionModelStore(MockPreferencesService())
+        val oldModel =
+            SubscriptionModel().apply {
+                id = "old"
+                type = SubscriptionType.PUSH
+            }
+        val newModel =
+            SubscriptionModel().apply {
+                id = "new"
+                type = SubscriptionType.PUSH
+            }
+        store.add(oldModel)
+        val events = mutableListOf<String>()
+        store.subscribe(
+            object : IModelStoreChangeHandler<SubscriptionModel> {
+                override fun onModelAdded(
+                    model: SubscriptionModel,
+                    tag: String,
+                ) {
+                    events.add("added ${model.id} $tag")
+                }
+
+                override fun onModelUpdated(
+                    args: ModelChangedArgs,
+                    tag: String,
+                ) {
+                    events.add("updated ${args.model.id} $tag")
+                }
+
+                override fun onModelRemoved(
+                    model: SubscriptionModel,
+                    tag: String,
+                ) {
+                    events.add("removed ${model.id} $tag")
+                }
+            },
+        )
+
+        // When
+        store.replaceAll(listOf(newModel), ModelChangeTags.NO_PROPOGATE, ModelChangeTags.NORMAL)
+        oldModel.address = "ignored"
+        newModel.address = "token"
+
+        // Then
+        events shouldBe listOf("removed old NO_PROPOGATE", "added new NORMAL", "updated new NORMAL")
     }
 })

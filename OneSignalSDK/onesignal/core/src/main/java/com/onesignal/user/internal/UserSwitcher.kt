@@ -60,12 +60,10 @@ class UserSwitcher(
         modify?.invoke(identityModel, propertiesModel)
 
         val subscriptions = mutableListOf<SubscriptionModel>()
-        val currentPushSubscription =
-            subscriptionModelStore.list()
-                .firstOrNull { it.id == configModel.pushSubscriptionId }
+        val currentPushSubscription = currentPushSubscription()
         val newPushSubscription =
             SubscriptionModel().apply {
-                id = currentPushSubscription?.id ?: idManager.createLocalId()
+                id = pushSubscriptionIdToKeep(currentPushSubscription) ?: idManager.createLocalId()
                 type = SubscriptionType.PUSH
                 optedIn = currentPushSubscription?.optedIn ?: true
                 address = currentPushSubscription?.address ?: ""
@@ -82,15 +80,37 @@ class UserSwitcher(
         configModel.pushSubscriptionId = newPushSubscription.id
         subscriptions.add(newPushSubscription)
 
-        subscriptionModelStore.clear(ModelChangeTags.NO_PROPOGATE)
         identityModelStore.replace(identityModel)
         propertiesModelStore.replace(propertiesModel)
 
-        if (suppressBackendOperation) {
-            subscriptionModelStore.replaceAll(subscriptions, ModelChangeTags.NO_PROPOGATE)
-        } else {
-            subscriptionModelStore.replaceAll(subscriptions)
-        }
+        // The previous user keeps their subscriptions on the backend, so removals never propagate.
+        subscriptionModelStore.replaceAll(
+            subscriptions,
+            removedTag = ModelChangeTags.NO_PROPOGATE,
+            addedTag = if (suppressBackendOperation) ModelChangeTags.NO_PROPOGATE else ModelChangeTags.NORMAL,
+        )
+    }
+
+    /**
+     * The push model the config names. If the store lost it, this is the replacement that was
+     * created when the push token was next retrieved.
+     */
+    private fun currentPushSubscription(): SubscriptionModel? {
+        val models = subscriptionModelStore.list()
+        return models.firstOrNull { it.id == configModel.pushSubscriptionId }
+            ?: models.firstOrNull { it.type == SubscriptionType.PUSH }
+    }
+
+    /**
+     * When the store lost the push model, the config still has the id of the device's subscription
+     * on the backend. Keeping that id moves the subscription to the new user instead of leaving it
+     * with the previous one.
+     */
+    private fun pushSubscriptionIdToKeep(currentPushSubscription: SubscriptionModel?): String? {
+        val currentId = currentPushSubscription?.id
+        return currentId?.takeUnless { idManager.isLocalId(it) }
+            ?: configModel.pushSubscriptionId
+            ?: currentId
     }
 
     fun createPushSubscriptionFromLegacySync(
