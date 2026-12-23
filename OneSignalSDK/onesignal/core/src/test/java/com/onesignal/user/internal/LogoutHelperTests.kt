@@ -1,18 +1,26 @@
 package com.onesignal.user.internal
 
+import com.onesignal.common.modeling.ModelChangeTags
 import com.onesignal.core.internal.config.ConfigModel
 import com.onesignal.core.internal.operations.IOperationRepo
+import com.onesignal.core.internal.operations.Operation
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.MockHelper
+import com.onesignal.mocks.MockPreferencesService
 import com.onesignal.user.internal.operations.LoginUserOperation
+import com.onesignal.user.internal.operations.UpdateSubscriptionOperation
+import com.onesignal.user.internal.operations.impl.listeners.SubscriptionModelStoreListener
 import com.onesignal.user.internal.subscriptions.SubscriptionModel
 import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
+import com.onesignal.user.internal.subscriptions.SubscriptionStatus
 import com.onesignal.user.internal.subscriptions.SubscriptionType
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.runs
 import io.mockk.verify
 import io.mockk.verifyOrder
 
@@ -242,5 +250,58 @@ class LogoutHelperTests : FunSpec({
         handled shouldBe false
         verify(exactly = 0) { mockUserSwitcher.createAndSwitchToNewUser(suppressBackendOperation = any()) }
         verify(exactly = 0) { mockSubscriptionModelStore.get(any()) }
+    }
+
+    /** Logs out under IV with a config that names "lost-id" and a store that only has [replacement]. */
+    fun logoutWithLostPushModel(
+        replacement: SubscriptionModel?,
+        configId: String = "lost-id",
+    ): List<UpdateSubscriptionOperation> {
+        val subscriptionModelStore = SubscriptionModelStore(MockPreferencesService())
+        replacement?.let { subscriptionModelStore.add(it, ModelChangeTags.NO_PROPOGATE) }
+        val identityModelStore = MockHelper.identityModelStore { it.onesignalId = onesignalId }
+        val configModelStore = MockHelper.configModelStore { it.pushSubscriptionId = configId }
+        val enqueued = mutableListOf<Operation>()
+        val operationRepo = mockk<IOperationRepo>(relaxed = true)
+        every { operationRepo.enqueue(capture(enqueued), any()) } just runs
+        SubscriptionModelStoreListener(subscriptionModelStore, operationRepo, identityModelStore, configModelStore).bootstrap()
+
+        switchUserIv(mockk(relaxed = true), subscriptionModelStore, configModelStore.model, ivBehaviorActive = true)
+
+        val updates = enqueued.map { it as UpdateSubscriptionOperation }
+        updates.forEach {
+            it.onesignalId shouldBe onesignalId
+            it.enabled shouldBe false
+            it.status shouldBe SubscriptionStatus.UNSUBSCRIBE
+        }
+        return updates
+    }
+
+    fun replacementPush(replacementId: String) =
+        SubscriptionModel().apply {
+            id = replacementId
+            type = SubscriptionType.PUSH
+            optedIn = true
+            address = "token"
+            status = SubscriptionStatus.SUBSCRIBED
+        }
+
+    test("switchUserIv unsubscribes the config's push subscription when its model is lost") {
+        logoutWithLostPushModel(null).map { it.subscriptionId } shouldBe listOf("lost-id")
+    }
+
+    test("switchUserIv also disables a local replacement for a lost push model") {
+        val updates = logoutWithLostPushModel(replacementPush("local-replacement"))
+
+        updates.map { it.subscriptionId } shouldBe listOf("local-replacement", "lost-id")
+        updates.last().address shouldBe "token"
+    }
+
+    test("switchUserIv only disables a replacement the backend already created") {
+        logoutWithLostPushModel(replacementPush("replacement-id")).map { it.subscriptionId } shouldBe listOf("replacement-id")
+    }
+
+    test("switchUserIv sends nothing for a lost push model the backend never had") {
+        logoutWithLostPushModel(null, configId = "local-lost") shouldBe emptyList()
     }
 })

@@ -2,7 +2,9 @@ package com.onesignal.user.internal.operations
 
 import com.onesignal.common.TimeUtils
 import com.onesignal.common.exceptions.BackendException
+import com.onesignal.common.modeling.IModelChangedHandler
 import com.onesignal.common.modeling.ModelChangeTags
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.core.internal.operations.ExecutionResult
 import com.onesignal.core.internal.operations.IOperationRepo
@@ -793,6 +795,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
         val executor: RefreshUserOperationExecutor,
         val subscriptionModelStore: SubscriptionModelStore,
         val configModelStore: ConfigModelStore,
+        val enqueued: List<Operation>,
     ) {
         val pushModel get() = subscriptionModelStore.list().single { it.type == SubscriptionType.PUSH }
     }
@@ -801,13 +804,14 @@ class RefreshUserOperationExecutorTests : FunSpec({
     fun buildLostPushModelHarness(
         serverPush: SubscriptionObject?,
         replacement: SubscriptionModel?,
+        serverReplacement: SubscriptionObject? = null,
     ): LostPushModelHarness {
         val mockUserBackendService = mockk<IUserBackendService>()
         coEvery { mockUserBackendService.getUser(appId, IdentityConstants.ONESIGNAL_ID, remoteOneSignalId) } returns
             CreateUserResponse(
                 mapOf(IdentityConstants.ONESIGNAL_ID to remoteOneSignalId),
                 PropertiesObject(),
-                listOfNotNull(serverPush),
+                listOfNotNull(serverPush, serverReplacement),
             )
         val identityModelStore = MockHelper.identityModelStore { it.onesignalId = remoteOneSignalId }
         every { identityModelStore.replace(any(), any()) } just runs
@@ -816,6 +820,11 @@ class RefreshUserOperationExecutorTests : FunSpec({
         val subscriptionModelStore = SubscriptionModelStore(MockPreferencesService())
         replacement?.let { subscriptionModelStore.add(it, ModelChangeTags.NO_PROPOGATE) }
         val configModelStore = MockHelper.configModelStore { it.pushSubscriptionId = existingSubscriptionId1 }
+
+        val enqueued = mutableListOf<Operation>()
+        val opRepo = mockk<IOperationRepo>(relaxed = true)
+        every { opRepo.enqueue(capture(enqueued), any()) } just runs
+        SubscriptionModelStoreListener(subscriptionModelStore, opRepo, identityModelStore, configModelStore).bootstrap()
 
         val executor =
             RefreshUserOperationExecutor(
@@ -828,12 +837,15 @@ class RefreshUserOperationExecutorTests : FunSpec({
                 getNewRecordState(),
                 getJwtTokenStore(), getIdentityVerificationService(),
             )
-        return LostPushModelHarness(executor, subscriptionModelStore, configModelStore)
+        return LostPushModelHarness(executor, subscriptionModelStore, configModelStore, enqueued)
     }
 
-    fun serverPush(notificationTypes: Int) =
+    fun serverPush(
+        notificationTypes: Int,
+        id: String = existingSubscriptionId1,
+    ) =
         SubscriptionObject(
-            existingSubscriptionId1,
+            id,
             SubscriptionObjectType.ANDROID_PUSH,
             enabled = notificationTypes > 0,
             notificationTypes = notificationTypes,
@@ -901,6 +913,32 @@ class RefreshUserOperationExecutorTests : FunSpec({
         response.operations shouldBe null
         harness.pushModel.optedIn shouldBe true
         harness.pushModel.remoteDisabledReason shouldBe remoteDisable
+        val update = harness.enqueued.single() as UpdateSubscriptionOperation
+        update.subscriptionId shouldBe existingSubscriptionId1
+        update.enabled shouldBe false
+        update.status shouldBe SubscriptionStatus.DISABLED_FROM_REST_API
+    }
+
+    test("lost push model: a remote disable is recorded before the model takes the server's id") {
+        Logging.logLevel = LogLevel.NONE
+        val remoteDisable = SubscriptionStatus.DISABLED_FROM_REST_API.value
+        val replacement = replacementPush()
+        val harness = buildLostPushModelHarness(serverPush(remoteDisable), replacement)
+        val reasonsWithServerId = mutableListOf<Int>()
+        replacement.subscribe(
+            object : IModelChangedHandler {
+                override fun onChanged(
+                    args: ModelChangedArgs,
+                    tag: String,
+                ) {
+                    if (replacement.id == existingSubscriptionId1) reasonsWithServerId.add(replacement.remoteDisabledReason)
+                }
+            },
+        )
+
+        harness.executor.execute(refreshOperations)
+
+        reasonsWithServerId.distinct() shouldBe listOf(remoteDisable)
     }
 
     test("lost push model: a token the server does not have yet is sent") {
@@ -956,5 +994,54 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         harness.pushModel.id shouldBe remoteSubscriptionId1
         harness.configModelStore.model.pushSubscriptionId shouldBe remoteSubscriptionId1
+    }
+
+    test("lost push model: an opt-out moves to a replacement the server already created") {
+        Logging.logLevel = LogLevel.NONE
+        val harness =
+            buildLostPushModelHarness(
+                serverPush(SubscriptionStatus.UNSUBSCRIBE.value),
+                replacementPush(id = remoteSubscriptionId1),
+                serverPush(1, id = remoteSubscriptionId1),
+            )
+
+        harness.executor.execute(refreshOperations)
+
+        harness.configModelStore.model.pushSubscriptionId shouldBe remoteSubscriptionId1
+        harness.pushModel.optedIn shouldBe false
+        val update = harness.enqueued.single() as UpdateSubscriptionOperation
+        update.subscriptionId shouldBe remoteSubscriptionId1
+        update.enabled shouldBe false
+        update.status shouldBe SubscriptionStatus.UNSUBSCRIBE
+    }
+
+    test("lost push model: a remote disable moves to a replacement the server already created") {
+        Logging.logLevel = LogLevel.NONE
+        val remoteDisable = SubscriptionStatus.MANUALLY_UNSUBSCRIBED.value
+        val harness =
+            buildLostPushModelHarness(
+                serverPush(remoteDisable),
+                replacementPush(id = remoteSubscriptionId1),
+                serverPush(1, id = remoteSubscriptionId1),
+            )
+
+        harness.executor.execute(refreshOperations)
+
+        harness.pushModel.remoteDisabledReason shouldBe remoteDisable
+        val update = harness.enqueued.single() as UpdateSubscriptionOperation
+        update.subscriptionId shouldBe remoteSubscriptionId1
+        update.enabled shouldBe false
+        update.status shouldBe SubscriptionStatus.MANUALLY_UNSUBSCRIBED
+    }
+
+    test("lost push model: an opt-in still being sent outranks the server's opt-out") {
+        Logging.logLevel = LogLevel.NONE
+        val replacement = replacementPush(id = remoteSubscriptionId1).apply { remoteDisableClearedByUser = true }
+        val harness = buildLostPushModelHarness(serverPush(SubscriptionStatus.UNSUBSCRIBE.value), replacement)
+
+        harness.executor.execute(refreshOperations)
+
+        harness.pushModel.optedIn shouldBe true
+        harness.enqueued shouldBe emptyList()
     }
 })
