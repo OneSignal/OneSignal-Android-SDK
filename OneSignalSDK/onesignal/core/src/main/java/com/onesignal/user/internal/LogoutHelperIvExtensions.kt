@@ -1,7 +1,12 @@
 package com.onesignal.user.internal
 
+import com.onesignal.common.IDManager
+import com.onesignal.common.modeling.ModelChangeTags
 import com.onesignal.core.internal.config.ConfigModel
+import com.onesignal.user.internal.subscriptions.SubscriptionModel
 import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
+import com.onesignal.user.internal.subscriptions.SubscriptionStatus
+import com.onesignal.user.internal.subscriptions.SubscriptionType
 
 /**
  * IV-specific behavior for [LogoutHelper]. The base-class call site dispatches via
@@ -37,8 +42,40 @@ internal fun switchUserIv(
     if (!ivBehaviorActive) return false
 
     configModel.pushSubscriptionId?.let { pushSubId ->
-        subscriptionModelStore.get(pushSubId)?.let { it.isDisabledInternally = true }
+        val pushSubscription = subscriptionModelStore.get(pushSubId)
+        if (pushSubscription != null) {
+            pushSubscription.isDisabledInternally = true
+        } else {
+            disableLostPushSubscription(subscriptionModelStore, pushSubId)
+        }
     }
     userSwitcher.createAndSwitchToNewUser(suppressBackendOperation = true)
     return true
+}
+
+/**
+ * Unsubscribes the device when the store has no model for the config's push subscription. A
+ * replacement the backend already created is the device's live subscription. Otherwise the lost one
+ * still is, and a replacement whose create is queued must not go out enabled either.
+ */
+private fun disableLostPushSubscription(
+    subscriptionModelStore: SubscriptionModelStore,
+    lostSubscriptionId: String,
+) {
+    val replacement = subscriptionModelStore.list().firstOrNull { it.type == SubscriptionType.PUSH }
+    replacement?.isDisabledInternally = true
+
+    val isReplacementOnBackend = replacement != null && !IDManager.isLocalId(replacement.id)
+    if (isReplacementOnBackend || IDManager.isLocalId(lostSubscriptionId)) return
+
+    val lostSubscription =
+        SubscriptionModel().apply {
+            id = lostSubscriptionId
+            type = SubscriptionType.PUSH
+            optedIn = replacement?.optedIn ?: true
+            address = replacement?.address ?: ""
+            status = replacement?.status ?: SubscriptionStatus.NO_PERMISSION
+        }
+    subscriptionModelStore.add(lostSubscription, ModelChangeTags.HYDRATE)
+    lostSubscription.isDisabledInternally = true
 }
