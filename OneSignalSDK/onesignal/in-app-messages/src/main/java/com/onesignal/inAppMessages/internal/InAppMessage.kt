@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.text.ParseException
+import java.util.Collections
 import java.util.Date
 
 /**
@@ -33,9 +34,9 @@ internal class InAppMessage(
         private set
 
     /**
-     * IAM clicks associated to this IAM
+     * IAM clicks associated to this IAM. Synchronized because dismissing saves it while clicks may still be changing it.
      */
-    var clickedClickIds: MutableSet<String> = mutableSetOf()
+    var clickedClickIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
         private set
 
     /**
@@ -84,7 +85,7 @@ internal class InAppMessage(
         redisplayStats: InAppMessageRedisplayStats,
         time: ITime,
     ) : this(messageId, time) {
-        clickedClickIds = clickIds.toMutableSet()
+        clickedClickIds = Collections.synchronizedSet(clickIds.toMutableSet())
         isDisplayedInSession = displayedInSession
         this.redisplayStats = redisplayStats
     }

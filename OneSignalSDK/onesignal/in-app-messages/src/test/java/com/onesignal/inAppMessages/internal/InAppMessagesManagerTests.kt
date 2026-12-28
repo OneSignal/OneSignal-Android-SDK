@@ -35,6 +35,7 @@ import com.onesignal.user.internal.subscriptions.ISubscriptionManager
 import com.onesignal.user.internal.subscriptions.SubscriptionModel
 import com.onesignal.user.subscriptions.IPushSubscription
 import com.onesignal.user.subscriptions.ISubscription
+import io.kotest.assertions.throwables.shouldNotThrowAny
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.coEvery
@@ -58,6 +59,7 @@ import java.util.Queue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.reflect.full.memberProperties
 import kotlin.reflect.jvm.isAccessible
@@ -994,6 +996,30 @@ class InAppMessagesManagerTests : FunSpec({
 
             // Then
             sentFirstClickFlags.mapValues { it.value.toList() } shouldBe messageIds.associateWith { listOf(true) }
+        }
+
+        test("click IDs can be read while clicks are changing them") {
+            // Given
+            val savedMessage = InAppMessage("message-id", setOf("click-a", "click-b"), false, InAppMessageRedisplayStats(mocks.time), mocks.time)
+
+            listOf(mocks.createInAppMessage(), savedMessage).forEach { message ->
+                (1..50).forEach { message.addClickId("existing-$it") }
+                val clicksDone = AtomicBoolean(false)
+                val clicks =
+                    thread {
+                        repeat(20_000) {
+                            message.addClickId("click-$it")
+                            message.removeClickId("click-$it")
+                        }
+                        clicksDone.set(true)
+                    }
+
+                // When / Then
+                shouldNotThrowAny {
+                    while (!clicksDone.get()) message.clickedClickIds.toString()
+                }
+                clicks.join()
+            }
         }
 
         test("different click IDs on the same message are each sent, only one as the first click") {

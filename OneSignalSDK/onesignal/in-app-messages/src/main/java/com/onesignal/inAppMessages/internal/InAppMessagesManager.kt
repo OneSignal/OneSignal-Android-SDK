@@ -1125,7 +1125,7 @@ internal class InAppMessagesManager(
 
     /**
      * Returns false if this click ID was already counted. The first-click flag is taken under the
-     * same lock so it can't end up on a duplicate that is never sent.
+     * same lock so that when identical clicks race, the one that is sent carries it.
      */
     private fun claimClick(
         message: InAppMessage,
