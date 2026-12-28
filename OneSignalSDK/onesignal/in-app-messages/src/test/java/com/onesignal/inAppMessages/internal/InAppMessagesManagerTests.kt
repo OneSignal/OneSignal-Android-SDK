@@ -54,6 +54,11 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Queue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CyclicBarrier
+import kotlin.concurrent.thread
 import kotlin.reflect.full.memberProperties
 import kotlin.reflect.jvm.isAccessible
 
@@ -962,6 +967,49 @@ class InAppMessagesManagerTests : FunSpec({
             coVerify { mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any()) }
             // Click should be removed from message on failure
             message.isClickAvailable("click-id") shouldBe true
+        }
+
+        test("concurrent clicks with the same click ID are sent once, as the first click") {
+            // Given
+            val sentFirstClickFlags = ConcurrentHashMap<String, Queue<Boolean>>()
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any())
+            } coAnswers {
+                sentFirstClickFlags.getOrPut(arg(3)) { ConcurrentLinkedQueue() }.add(arg(5))
+            }
+            val messageIds = (1..200).map { "message-$it" }
+
+            // When
+            messageIds.forEach { messageId ->
+                val message = mocks.createInAppMessage(id = messageId)
+                val startTogether = CyclicBarrier(2)
+                List(2) {
+                    val action = InAppMessageClickResult(JSONObject().put("id", "click-$messageId"), mockk())
+                    thread {
+                        startTogether.await()
+                        mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+                    }
+                }.forEach { it.join() }
+            }
+
+            // Then
+            sentFirstClickFlags.mapValues { it.value.toList() } shouldBe messageIds.associateWith { listOf(true) }
+        }
+
+        test("different click IDs on the same message are each sent, only one as the first click") {
+            // Given
+            val message = mocks.createInAppMessage()
+
+            // When
+            listOf("click-a", "click-b").forEach { clickId ->
+                val action = InAppMessageClickResult(JSONObject().put("id", clickId), mockk())
+                mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+            }
+            awaitIO()
+
+            // Then
+            coVerify(exactly = 1) { mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-a", true) }
+            coVerify(exactly = 1) { mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-b", false) }
         }
     }
 
