@@ -7,6 +7,7 @@ import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.operations.LoginUserOperation
 import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
 
+@Suppress("LongParameterList")
 internal class LogoutHelper(
     private val identityModelStore: IdentityModelStore,
     private val userSwitcher: UserSwitcher,
@@ -15,19 +16,25 @@ internal class LogoutHelper(
     private val subscriptionModelStore: SubscriptionModelStore,
     private val identityVerificationService: IdentityVerificationService,
     private val lock: Any,
+    private val notifyLoggedOut: () -> Unit,
 ) {
-    internal data class LogoutEnqueueContext(
-        val appId: String,
-        val newOnesignalId: String,
-    )
+    /** The work left after the user switch, to be run by [completeLogout]. */
+    internal sealed class LogoutContext {
+        data class CreateAnonymousUser(
+            val appId: String,
+            val newOnesignalId: String,
+        ) : LogoutContext()
+
+        object NotifyLoggedOut : LogoutContext()
+    }
 
     /**
      * Synchronously switches to a new device-scoped user under the login/logout lock
      * so subsequent SDK calls (e.g. addTag) see the new anonymous user immediately.
-     * Returns context needed for [enqueueLogout], or null if no user was logged in
+     * Returns context needed for [completeLogout], or null if no user was logged in
      * (no switch needed).
      */
-    internal fun switchUser(): LogoutEnqueueContext? {
+    internal fun switchUser(): LogoutContext? {
         synchronized(lock) {
             if (identityModelStore.model.externalId == null) {
                 return null
@@ -47,27 +54,35 @@ internal class LogoutHelper(
                 // IV-required: subscription is internally disabled and the user-switch
                 // suppressed backend op enqueue. Don't enqueue anonymous LoginUserOperation —
                 // the anonymous user cannot authenticate without a JWT.
-                return null
+                return LogoutContext.NotifyLoggedOut
             }
 
             // Create new device-scoped user (clears external ID)
             userSwitcher.createAndSwitchToNewUser()
 
-            return LogoutEnqueueContext(configModel.appId, identityModelStore.model.onesignalId)
+            return LogoutContext.CreateAnonymousUser(configModel.appId, identityModelStore.model.onesignalId)
         }
     }
 
     /**
-     * Enqueues the anonymous [LoginUserOperation] for the newly-created device-scoped user.
+     * Finishes the logout started by [switchUser]. Call it off the main thread and without holding
+     * the login/logout lock, since it can run the app's user state observers.
+     *
+     * Creating the anonymous user notifies observers once the backend assigns its ID. With identity
+     * verification that user is never created, so observers are notified here instead.
      */
-    internal fun enqueueLogout(context: LogoutEnqueueContext) {
-        operationRepo.enqueue(
-            LoginUserOperation(
-                context.appId,
-                context.newOnesignalId,
-                null,
-                // No external ID for device-scoped user
-            ),
-        )
+    internal fun completeLogout(context: LogoutContext) {
+        when (context) {
+            is LogoutContext.CreateAnonymousUser ->
+                operationRepo.enqueue(
+                    LoginUserOperation(
+                        context.appId,
+                        context.newOnesignalId,
+                        null,
+                        // No external ID for device-scoped user
+                    ),
+                )
+            LogoutContext.NotifyLoggedOut -> notifyLoggedOut()
+        }
     }
 }

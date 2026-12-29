@@ -47,6 +47,7 @@ import com.onesignal.user.IUserManager
 import com.onesignal.user.UserModule
 import com.onesignal.user.internal.LoginHelper
 import com.onesignal.user.internal.LogoutHelper
+import com.onesignal.user.internal.UserManager
 import com.onesignal.user.internal.UserSwitcher
 import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.isUsableAppId
@@ -274,6 +275,7 @@ internal class OneSignalImp : IOneSignal,
             subscriptionModelStore = subscriptionModelStore,
             identityVerificationService = identityVerificationService,
             lock = loginLogoutLock,
+            notifyLoggedOut = { services.getService<UserManager>().notifyLoggedOut() },
         )
     }
 
@@ -539,7 +541,7 @@ internal class OneSignalImp : IOneSignal,
 
         val context = logoutHelper.switchUser() ?: return
 
-        suspendifyOnIO { logoutHelper.enqueueLogout(context) }
+        suspendifyOnIO { logoutHelper.completeLogout(context) }
     }
 
     override fun updateUserJwt(
@@ -768,7 +770,7 @@ internal class OneSignalImp : IOneSignal,
             if (!gate.awaitReady(SdkOperation.LOGOUT)) return@withContext
 
             val context = logoutHelper.switchUser() ?: return@withContext
-            logoutHelper.enqueueLogout(context)
+            logoutHelper.completeLogout(context)
         }
 
     private fun requireExternalId(

@@ -248,10 +248,14 @@ internal open class UserManager(
         tag: String,
     ) {
         if (args.property == IdentityConstants.ONESIGNAL_ID) {
-            val newUserState = UserState(args.newValue.toString(), externalId)
-            this.changeHandlersNotifier.fire {
-                it.onUserStateChange(UserChangedState(newUserState))
-            }
+            fireUserStateChange(UserState(args.newValue.toString(), externalId))
         }
+    }
+
+    /** Tells observers that no user is logged in, for a logout that never gets a backend-assigned ID. */
+    fun notifyLoggedOut() = fireUserStateChange(UserState("", ""))
+
+    private fun fireUserStateChange(state: UserState) {
+        changeHandlersNotifier.fire { it.onUserStateChange(UserChangedState(state)) }
     }
 }
