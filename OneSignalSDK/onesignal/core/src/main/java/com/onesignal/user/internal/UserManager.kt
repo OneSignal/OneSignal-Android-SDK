@@ -248,14 +248,26 @@ internal open class UserManager(
         tag: String,
     ) {
         if (args.property == IdentityConstants.ONESIGNAL_ID) {
-            fireUserStateChange(UserState(args.newValue.toString(), externalId))
+            val newUserState = UserState(args.newValue.toString(), externalId)
+            this.changeHandlersNotifier.fire {
+                it.onUserStateChange(UserChangedState(newUserState))
+            }
         }
     }
 
-    /** Tells observers that no user is logged in, for a logout that never gets a backend-assigned ID. */
-    fun notifyLoggedOut() = fireUserStateChange(UserState("", ""))
-
-    private fun fireUserStateChange(state: UserState) {
-        changeHandlersNotifier.fire { it.onUserStateChange(UserChangedState(state)) }
+    /**
+     * Tells observers that no user is logged in, for a logout that never gets a backend-assigned ID.
+     * It can run inside the app's own logout call, so an observer that throws must not fail that call.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    fun notifyLoggedOut() {
+        val state = UserChangedState(UserState("", ""))
+        changeHandlersNotifier.fire {
+            try {
+                it.onUserStateChange(state)
+            } catch (e: Exception) {
+                Logging.error("A user state observer threw on logout", e)
+            }
+        }
     }
 }

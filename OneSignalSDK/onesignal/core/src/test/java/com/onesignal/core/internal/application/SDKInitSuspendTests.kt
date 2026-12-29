@@ -7,12 +7,18 @@ import com.onesignal.ErrorCode
 import com.onesignal.OneSignalUserProfile
 import com.onesignal.common.threading.DispatcherTestHooks
 import com.onesignal.common.threading.OneSignalDispatchers
+import com.onesignal.core.internal.config.ConfigModelStore
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.internal.OneSignalImp
+import com.onesignal.user.internal.identity.IdentityModelStore
+import com.onesignal.user.internal.jwt.JwtRequirement
+import com.onesignal.user.state.IUserStateObserver
+import com.onesignal.user.state.UserChangedState
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CopyOnWriteArrayList
 
 @RobolectricTest
 class SDKInitSuspendTests : FunSpec({
@@ -143,6 +149,37 @@ class SDKInitSuspendTests : FunSpec({
             os.login("user2")
             os.user.externalId shouldBe "user2"
         }
+    }
+
+    test("logoutSuspend with identity verification notifies every observer even when one throws") {
+        val os = OneSignalImp()
+        val states = CopyOnWriteArrayList<Pair<String, String>>()
+        // Missing consent holds back the remote params fetch, which would replace the requirement set below.
+        os.consentRequired = true
+
+        runBlocking {
+            os.initWithContextSuspend(IsolatedPrefsContext(getApplicationContext()), "testAppId") shouldBe true
+            os.getService(ConfigModelStore::class.java).model.useIdentityVerification = JwtRequirement.REQUIRED
+            os.getService(IdentityModelStore::class.java).model.externalId = "user1"
+            os.user.addObserver(
+                object : IUserStateObserver {
+                    override fun onUserStateChange(state: UserChangedState) = error("observer failure")
+                },
+            )
+            os.user.addObserver(
+                object : IUserStateObserver {
+                    override fun onUserStateChange(state: UserChangedState) {
+                        states.add(state.current.onesignalId to state.current.externalId)
+                    }
+                },
+            )
+
+            os.logoutSuspend()
+            os.logoutSuspend()
+        }
+
+        os.user.externalId shouldBe ""
+        states.toList() shouldBe listOf("" to "")
     }
 
     test("suspend login, logout and updateUserJwt are ignored without throwing when initWithContext is never called") {
