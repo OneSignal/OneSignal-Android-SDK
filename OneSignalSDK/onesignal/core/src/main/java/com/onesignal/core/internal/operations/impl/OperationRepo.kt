@@ -24,7 +24,9 @@ import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.user.internal.identity.IdentityModelStore
 import com.onesignal.user.internal.jwt.JwtRequirement
 import com.onesignal.user.internal.jwt.JwtTokenStore
+import com.onesignal.user.internal.operations.CreateSubscriptionOperation
 import com.onesignal.user.internal.operations.LoginUserOperation
+import com.onesignal.user.internal.operations.UpdateSubscriptionOperation
 import com.onesignal.user.internal.operations.impl.states.NewRecordsState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +119,9 @@ internal class OperationRepo(
     private val inFlightLogins = mutableMapOf<String, OperationQueueItem>()
     private val waiter = WaiterWithValue<LoopWaiterMessage>()
     private var paused = false
+
+    // Guarded by queue.
+    private val removedSubscriptionIds = mutableSetOf<String>()
 
     // Guarded by queue. Set by a force that lands while ops are out of the queue executing.
     private var forcedDuringExecute = false
@@ -565,6 +570,35 @@ internal class OperationRepo(
         waiter.wake(LoopWaiterMessage(endedWait))
     }
 
+    override fun removeSubscriptionOperations(subscriptionId: String) {
+        // On the repo's scope so it runs after the enqueues that came before it.
+        scope.launch {
+            synchronized(queue) {
+                removedSubscriptionIds.add(subscriptionId)
+                dropRemovedSubscriptionOperations()
+                // One that is executing is not in the queue, but would be loaded again after a kill.
+                _operationModelStore.list().filter { isForRemovedSubscription(it) }.forEach { _operationModelStore.remove(it.id) }
+            }
+        }
+    }
+
+    /** THIS SHOULD BE CALLED WHILE THE QUEUE IS SYNCHRONIZED!! */
+    private fun dropRemovedSubscriptionOperations() {
+        if (removedSubscriptionIds.isEmpty()) return
+        val dropped = queue.filter { isForRemovedSubscription(it.operation) }
+        if (dropped.isEmpty()) return
+        Logging.debug("OperationRepo: dropping operations for subscriptions no longer in use: $dropped")
+        queue.removeAll(dropped)
+        dropAndWake(dropped)
+    }
+
+    private fun isForRemovedSubscription(operation: Operation) =
+        when (operation) {
+            is CreateSubscriptionOperation -> operation.subscriptionId in removedSubscriptionIds
+            is UpdateSubscriptionOperation -> operation.subscriptionId in removedSubscriptionIds
+            else -> false
+        }
+
     /**
      * Drops queued operations whose externalId is null. Called by the IV-aware HYDRATE
      * choreography in [OperationRepoIvExtensions] when `jwt_required` becomes REQUIRED
@@ -835,6 +869,9 @@ internal class OperationRepo(
         val ivBehaviorActive = _identityVerificationService.ivBehaviorActive
         val now = _time.elapsedRealtimeMillis
         return synchronized(queue) {
+            // Again here for operations that were executing when their subscription was removed, or
+            // were not loaded yet.
+            dropRemovedSubscriptionOperations()
             val startingOp = findStartingOp(now, bucketFilter, newCodePathsRun, ivBehaviorActive)
 
             if (startingOp != null) {

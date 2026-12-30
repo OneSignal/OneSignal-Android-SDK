@@ -188,7 +188,7 @@ internal class RefreshUserOperationExecutor(
                 ExecutionResult.SUCCESS,
                 idTranslations = recovery?.idTranslations,
                 operations =
-                listOfNotNull<Operation>(recovery?.retireOperation, pushSelfHealOperationForStuckSubscription)
+                listOfNotNull<Operation>(recovery?.operation, pushSelfHealOperationForStuckSubscription)
                     .ifEmpty { null },
             )
         } catch (ex: BackendException) {
@@ -226,8 +226,9 @@ internal class RefreshUserOperationExecutor(
      * Without it the refresh would drop any replacement push model on every launch.
      *
      * If the server still has the subscription, the replacement model (or a new one) takes over its
-     * id. Otherwise the config is pointed at the replacement, and the subscription it replaces is
-     * disabled so the user is not left with two.
+     * id, unless the server already created the replacement with a token of its own. Otherwise the
+     * config is pointed at the replacement, and the subscription it replaces is disabled so the user
+     * is not left with two.
      *
      * @return the follow-up work for the operation repo, or null when there is none.
      */
@@ -245,13 +246,16 @@ internal class RefreshUserOperationExecutor(
             }
 
         var recovery: PushRecovery? = null
-        val canUseServerId = serverSubscription != null && (replacement == null || IDManager.isLocalId(replacement.id))
+        val canUseServerId = replacement == null || IDManager.isLocalId(replacement.id) || replacement.address.isEmpty()
         if (serverSubscription != null && canUseServerId) {
             Logging.warn("RefreshUserOperationExecutor: push subscription $configId has no local model. Restoring it from the server.")
             if (replacement != null) {
-                // The replacement's create can still be queued under its local id.
-                recovery = PushRecovery(idTranslations = mapOf(replacement.id to configId))
+                // The replacement's create can still be queued under its old id.
+                val idTranslations = mapOf(replacement.id to configId)
                 adoptServerSubscription(replacement, serverSubscription, configId)
+                // Queued in the same step as the translation, so a kill cannot leave the create to be
+                // sent without the recovered state.
+                recovery = PushRecovery(currentStateOperation(op, replacement), idTranslations)
             } else {
                 _subscriptionsModelStore.add(pushModelFromServer(serverSubscription, configId), ModelChangeTags.HYDRATE)
             }
@@ -260,7 +264,7 @@ internal class RefreshUserOperationExecutor(
             if (serverSubscription != null) {
                 // NORMAL so the server's record of the replacement is updated too.
                 keepServerDisable(replacement, pushModelFromServer(serverSubscription, configId), ModelChangeTags.NORMAL)
-                recovery = PushRecovery(retireOperation = retireOperation(op, serverSubscription, configId))
+                recovery = PushRecovery(retireOperation(op, serverSubscription, configId))
             }
             _configModelStore.model.pushSubscriptionId = replacement.id
         }
@@ -268,16 +272,33 @@ internal class RefreshUserOperationExecutor(
     }
 
     private class PushRecovery(
+        val operation: UpdateSubscriptionOperation?,
         val idTranslations: Map<String, String>? = null,
-        val retireOperation: UpdateSubscriptionOperation? = null,
     )
+
+    private fun currentStateOperation(
+        op: RefreshUserOperation,
+        model: SubscriptionModel,
+    ): UpdateSubscriptionOperation {
+        val (enabled, status) = SubscriptionModelStoreListener.getSubscriptionEnabledAndStatus(model)
+        return UpdateSubscriptionOperation(
+            op.appId,
+            op.onesignalId,
+            _identityModelStore.model.externalId,
+            model.id,
+            model.type,
+            enabled,
+            model.address,
+            status,
+        )
+    }
 
     private fun retireOperation(
         op: RefreshUserOperation,
         serverSubscription: SubscriptionObject,
         subscriptionId: String,
     ): UpdateSubscriptionOperation? {
-        if (!isEnabledOnServer(serverSubscription)) return null
+        if (!serverSubscription.isEnabledOnServer) return null
         return UpdateSubscriptionOperation(
             op.appId,
             op.onesignalId,
@@ -289,9 +310,6 @@ internal class RefreshUserOperationExecutor(
             SubscriptionStatus.UNSUBSCRIBE,
         )
     }
-
-    private fun isEnabledOnServer(subscription: SubscriptionObject) =
-        subscription.enabled == true && (subscription.notificationTypes ?: 0) > 0
 
     /**
      * The replacement has the current token and permission, but not the opt-out or remote disable
@@ -311,8 +329,8 @@ internal class RefreshUserOperationExecutor(
             replacement.setStringProperty(SubscriptionModel::address.name, fromServer.address, ModelChangeTags.HYDRATE)
         }
         replacement.setStringProperty(SubscriptionModel::id.name, subscriptionId, ModelChangeTags.HYDRATE)
-        // Forces an update with the recovered state. It lands behind the replacement's queued create,
-        // whose payload predates the recovery, and the two are sent as one request.
+        // Forces an update with the recovered state behind the replacement's queued operations. The
+        // last update in a batch wins, and an update already queued there predates the recovery.
         replacement.setStringProperty(
             SubscriptionModel::id.name,
             subscriptionId,
@@ -381,7 +399,7 @@ internal class RefreshUserOperationExecutor(
         }
 
         val (localEnabled, localStatus) = SubscriptionModelStoreListener.getSubscriptionEnabledAndStatus(cachedPushSubscriptionModel)
-        val serverEnabled = isEnabledOnServer(serverSubscription)
+        val serverEnabled = serverSubscription.isEnabledOnServer
         // A remote disable is deliberate suppression, not the stuck-subscription drift this
         // self-heal exists for; leave it in place.
         val serverDisabledRemotely = SubscriptionStatus.isRemoteDisable(serverSubscription.notificationTypes)
@@ -394,16 +412,7 @@ internal class RefreshUserOperationExecutor(
                     "local enabled=$localEnabled status=$localStatus). Enqueuing follow-up update-subscription op to re-assert local " +
                     "truth via PATCH /subscriptions/{id}.",
             )
-            UpdateSubscriptionOperation(
-                op.appId,
-                op.onesignalId,
-                _identityModelStore.model.externalId,
-                pushSubscriptionId,
-                cachedPushSubscriptionModel.type,
-                localEnabled,
-                cachedPushSubscriptionModel.address,
-                localStatus,
-            )
+            currentStateOperation(op, cachedPushSubscriptionModel)
         } else {
             null
         }
@@ -455,3 +464,6 @@ internal class RefreshUserOperationExecutor(
         const val REFRESH_USER = "refresh-user"
     }
 }
+
+private val SubscriptionObject.isEnabledOnServer: Boolean
+    get() = enabled == true && (notificationTypes ?: 0) > 0

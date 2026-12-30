@@ -292,6 +292,45 @@ class UserSwitcherTests : FunSpec({
         newPushModel.id shouldBe mocks.testSubscriptionId
         newPushModel.address shouldBe "existing-token"
         newPushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
+        verify(exactly = 1) { mocks.mockOperationRepo.removeSubscriptionOperations("local-replacement") }
+    }
+
+    test("createAndSwitchToNewUser keeps the queued operations of a local push subscription it carries over") {
+        // Given
+        val mocks = Mocks()
+        every { mocks.mockIdManager.isLocalId(any()) } answers { firstArg<String>().startsWith("local-") }
+        every { mocks.mockConfigModel.pushSubscriptionId } returns "local-push"
+        val userSwitcher = mocks.createUserSwitcher()
+        mocks.subscriptionModelStore!!.add(
+            mocks.createExistingSubscription().apply { id = "local-push" },
+            ModelChangeTags.NO_PROPOGATE,
+        )
+
+        // When
+        userSwitcher.createAndSwitchToNewUser()
+
+        // Then
+        mocks.subscriptionModelStore!!.list().single().id shouldBe "local-push"
+        verify(exactly = 0) { mocks.mockOperationRepo.removeSubscriptionOperations(any()) }
+    }
+
+    test("createAndSwitchToNewUser does not keep a replacement the server created without a token") {
+        // Given
+        val mocks = Mocks()
+        val userSwitcher = mocks.createUserSwitcher()
+        mocks.subscriptionModelStore!!.add(
+            mocks.createExistingSubscription().apply {
+                id = "server-replacement"
+                address = ""
+            },
+            ModelChangeTags.NO_PROPOGATE,
+        )
+
+        // When
+        userSwitcher.createAndSwitchToNewUser()
+
+        // Then
+        mocks.subscriptionModelStore!!.list().single().id shouldBe mocks.testSubscriptionId
     }
 
     test("createPushSubscriptionFromLegacySync creates subscription from legacy data") {

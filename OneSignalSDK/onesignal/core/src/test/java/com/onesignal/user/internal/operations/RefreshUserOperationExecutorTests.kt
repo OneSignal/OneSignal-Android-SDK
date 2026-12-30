@@ -800,6 +800,11 @@ class RefreshUserOperationExecutorTests : FunSpec({
         val pushModel get() = subscriptionModelStore.list().single { it.type == SubscriptionType.PUSH }
     }
 
+    infix fun Operation.shouldBeSameUpdateAs(other: Operation) {
+        fun fields(op: UpdateSubscriptionOperation) = listOf(op.onesignalId, op.subscriptionId, op.enabled, op.address, op.status)
+        fields(this as UpdateSubscriptionOperation) shouldBe fields(other as UpdateSubscriptionOperation)
+    }
+
     /** The config names [existingSubscriptionId1], but the store only has [replacement], if anything. */
     fun buildLostPushModelHarness(
         serverPush: SubscriptionObject?,
@@ -873,7 +878,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
         val response = harness.executor.execute(refreshOperations)
 
         response.result shouldBe ExecutionResult.SUCCESS
-        response.operations shouldBe null
+        (response.operations!!.single() as UpdateSubscriptionOperation).enabled shouldBe true
         response.idTranslations shouldBe mapOf("local-replacement" to existingSubscriptionId1)
         harness.pushModel.id shouldBe existingSubscriptionId1
         harness.pushModel.optedIn shouldBe true
@@ -898,7 +903,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        response.operations shouldBe null
+        response.operations!!.single() shouldBeSameUpdateAs harness.enqueued.single()
         harness.pushModel.id shouldBe existingSubscriptionId1
         harness.pushModel.optedIn shouldBe false
         harness.pushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
@@ -911,7 +916,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        response.operations shouldBe null
+        response.operations!!.single() shouldBeSameUpdateAs harness.enqueued.single()
         harness.pushModel.optedIn shouldBe true
         harness.pushModel.remoteDisabledReason shouldBe remoteDisable
         val update = harness.enqueued.single() as UpdateSubscriptionOperation
@@ -948,7 +953,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        response.operations shouldBe null
+        response.operations!!.single() shouldBeSameUpdateAs harness.enqueued.single()
         val update = harness.enqueued.single() as UpdateSubscriptionOperation
         update.subscriptionId shouldBe existingSubscriptionId1
         update.address shouldBe "new-token"
@@ -961,7 +966,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        response.operations shouldBe null
+        response.operations!!.single() shouldBeSameUpdateAs harness.enqueued.single()
         val update = harness.enqueued.single() as UpdateSubscriptionOperation
         update.enabled shouldBe false
         update.status shouldBe SubscriptionStatus.NO_PERMISSION
@@ -974,9 +979,26 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        response.operations shouldBe null
+        response.operations!!.single() shouldBeSameUpdateAs harness.enqueued.single()
         harness.pushModel.address shouldBe onDevicePushToken
         harness.pushModel.status shouldBe SubscriptionStatus.SUBSCRIBED
+    }
+
+    test("lost push model: a replacement the server created without a token gives way to the original") {
+        Logging.logLevel = LogLevel.NONE
+        val replacement =
+            replacementPush(id = remoteSubscriptionId1, address = "", status = SubscriptionStatus.FIREBASE_FCM_INIT_ERROR)
+        val harness = buildLostPushModelHarness(serverPush(1), replacement)
+
+        val response = harness.executor.execute(refreshOperations)
+
+        val update = response.operations!!.single() as UpdateSubscriptionOperation
+        update.subscriptionId shouldBe existingSubscriptionId1
+        update.enabled shouldBe true
+        update.address shouldBe onDevicePushToken
+        response.idTranslations shouldBe mapOf(remoteSubscriptionId1 to existingSubscriptionId1)
+        harness.pushModel.id shouldBe existingSubscriptionId1
+        harness.configModelStore.model.pushSubscriptionId shouldBe existingSubscriptionId1
     }
 
     test("lost push model: the config follows the replacement when the server has no such subscription") {

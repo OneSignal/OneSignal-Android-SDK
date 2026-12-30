@@ -60,7 +60,8 @@ class UserSwitcher(
         modify?.invoke(identityModel, propertiesModel)
 
         val subscriptions = mutableListOf<SubscriptionModel>()
-        val currentPushSubscription = currentPushSubscription()
+        val currentPushModels = subscriptionModelStore.list().filter { it.type == SubscriptionType.PUSH }
+        val currentPushSubscription = currentPushModels.currentFor(configModel.pushSubscriptionId)
         val newPushSubscription =
             SubscriptionModel().apply {
                 id = pushSubscriptionIdToKeep(currentPushSubscription) ?: idManager.createLocalId()
@@ -89,26 +90,32 @@ class UserSwitcher(
             removedTag = ModelChangeTags.NO_PROPOGATE,
             addedTag = if (suppressBackendOperation) ModelChangeTags.NO_PROPOGATE else ModelChangeTags.NORMAL,
         )
+
+        dropAbandonedCreates(currentPushModels, newPushSubscription.id)
     }
 
     /**
-     * The push model the config names. If the store lost it, this is the replacement that was
-     * created when the push token was next retrieved.
+     * A replacement that gave way to the config's id can still have its create queued, which would
+     * give the previous user a subscription with this device's token.
      */
-    private fun currentPushSubscription(): SubscriptionModel? {
-        val models = subscriptionModelStore.list()
-        return models.firstOrNull { it.id == configModel.pushSubscriptionId }
-            ?: models.firstOrNull { it.type == SubscriptionType.PUSH }
+    private fun dropAbandonedCreates(
+        previousPushModels: List<SubscriptionModel>,
+        keptId: String,
+    ) {
+        previousPushModels
+            .map { it.id }
+            .filter { it != keptId && idManager.isLocalId(it) }
+            .forEach { operationRepo.removeSubscriptionOperations(it) }
     }
 
     /**
      * When the store lost the push model, the config still has the id of the device's subscription
      * on the backend. Keeping that id moves the subscription to the new user instead of leaving it
-     * with the previous one.
+     * with the previous one. A replacement with no token cannot receive pushes, so it never wins.
      */
     private fun pushSubscriptionIdToKeep(currentPushSubscription: SubscriptionModel?): String? {
         val currentId = currentPushSubscription?.id
-        return currentId?.takeUnless { idManager.isLocalId(it) }
+        return currentId?.takeUnless { idManager.isLocalId(it) || currentPushSubscription.address.isEmpty() }
             ?: configModel.pushSubscriptionId
             ?: currentId
     }
@@ -254,3 +261,10 @@ class UserSwitcher(
         preferencesService.clearLegacyPlayerId()
     }
 }
+
+/**
+ * The push model the config names. If the store lost it, this is the replacement that was created
+ * when the push token was next retrieved.
+ */
+private fun List<SubscriptionModel>.currentFor(configId: String?): SubscriptionModel? =
+    firstOrNull { it.id == configId } ?: firstOrNull()
