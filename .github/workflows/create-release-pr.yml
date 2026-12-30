@@ -18,8 +18,8 @@ on:
         default: "main"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 jobs:
   determine-version:
