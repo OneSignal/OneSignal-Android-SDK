@@ -1,8 +1,7 @@
 # Checks if the PR title follows semantic commit message conventions
 name: Lint PR
 permissions:
-  contents: read
-  pull-requests: write
+  pull-requests: read
 
 on:
   pull_request:
