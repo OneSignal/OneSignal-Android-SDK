@@ -114,6 +114,9 @@ internal class InAppMessagesManager(
     // IAM clicks that have been successfully posted to our backend and should not be counted again
     private val clickedClickIds: MutableSet<String> = mutableSetOf()
 
+    // Each click runs in its own IO coroutine, so claiming a click ID has to be atomic.
+    private val clickLock = Any()
+
     // Ordered IAMs queued to display, includes the message currently displaying, if any.
     private val messageDisplayQueue: MutableList<InAppMessage> = mutableListOf()
     private val messageDisplayQueueMutex = Mutex()
@@ -526,7 +529,7 @@ internal class InAppMessagesManager(
                 // list when an IAM is dismissed or we are re-displaying the same one
                 viewedPageIds.clear()
                 _prefs.viewPageImpressionedIds = viewedPageIds
-                message.clearClickIds()
+                synchronized(clickLock) { message.clearClickIds() }
             }
         }
     }
@@ -849,7 +852,6 @@ internal class InAppMessagesManager(
         action: InAppMessageClickResult,
     ) {
         suspendifyOnIO {
-            action.isFirstClick = message.takeActionAsUnique()
             firePublicClickHandler(message, action)
             beginProcessingPrompts(message, action.prompts)
             fireClickAction(action)
@@ -1094,18 +1096,8 @@ internal class InAppMessagesManager(
         val variantId = InAppHelper.variantIdForMessage(message, _languageContext) ?: return
         val clickId = action.clickId
 
-        // If IAM has redisplay the clickId may be available
-        val clickAvailableByRedisplay = message.redisplayStats.isRedisplayEnabled && clickId != null && message.isClickAvailable(clickId)
-
-        // Never count multiple clicks for the same click UUID unless that click is from an IAM with redisplay
-        if (!clickAvailableByRedisplay && clickedClickIds.contains(clickId)) {
+        if (!claimClick(message, action)) {
             return
-        }
-
-        if (clickId != null) {
-            clickedClickIds.add(clickId)
-            // Track clickId per IAM
-            message.addClickId(clickId)
         }
 
         try {
@@ -1119,15 +1111,45 @@ internal class InAppMessagesManager(
             )
 
             // Persist success click to disk. Id already added to set before making the network call
-            _prefs.clickedMessagesId = clickedClickIds
+            synchronized(clickLock) { _prefs.clickedMessagesId = clickedClickIds.toSet() }
         } catch (ex: BackendException) {
-            clickedClickIds.remove(clickId)
+            synchronized(clickLock) {
+                clickedClickIds.remove(clickId)
 
-            if (clickId != null) {
-                message.removeClickId(clickId)
+                if (clickId != null) {
+                    message.removeClickId(clickId)
+                }
             }
         }
     }
+
+    /**
+     * Returns false if this click ID was already counted. The first-click flag is taken under the
+     * same lock so that when identical clicks race, the one that is sent carries it.
+     */
+    private fun claimClick(
+        message: InAppMessage,
+        action: InAppMessageClickResult,
+    ): Boolean =
+        synchronized(clickLock) {
+            action.isFirstClick = message.takeActionAsUnique()
+
+            val clickId = action.clickId ?: return true
+
+            // If IAM has redisplay the clickId may be available
+            val clickAvailableByRedisplay = message.redisplayStats.isRedisplayEnabled && message.isClickAvailable(clickId)
+
+            // Never count multiple clicks for the same click UUID unless that click is from an IAM with redisplay
+            if (!clickAvailableByRedisplay && clickedClickIds.contains(clickId)) {
+                Logging.verbose("InAppMessagesManager: Already sent click for id: $clickId")
+                return false
+            }
+
+            clickedClickIds.add(clickId)
+            // Track clickId per IAM
+            message.addClickId(clickId)
+            true
+        }
 
     private fun showAlertDialogMessage(
         inAppMessage: InAppMessage,

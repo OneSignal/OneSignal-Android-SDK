@@ -35,6 +35,7 @@ import com.onesignal.user.internal.subscriptions.ISubscriptionManager
 import com.onesignal.user.internal.subscriptions.SubscriptionModel
 import com.onesignal.user.subscriptions.IPushSubscription
 import com.onesignal.user.subscriptions.ISubscription
+import io.kotest.assertions.throwables.shouldNotThrowAny
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.coEvery
@@ -54,6 +55,15 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Queue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.reflect.full.memberProperties
 import kotlin.reflect.jvm.isAccessible
 
@@ -221,6 +231,19 @@ private class Mocks {
         jwtTokenStore,
         identityVerificationService,
     )
+
+    fun raceClicks(messageId: String, vararg clickIds: String) {
+        val message = createInAppMessage(id = messageId)
+        val startTogether = CyclicBarrier(clickIds.size)
+        clickIds
+            .map { clickId ->
+                val action = InAppMessageClickResult(JSONObject().put("id", clickId), mockk())
+                thread {
+                    startTogether.await()
+                    inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+                }
+            }.forEach { it.join() }
+    }
 }
 
 class InAppMessagesManagerTests : FunSpec({
@@ -962,6 +985,106 @@ class InAppMessagesManagerTests : FunSpec({
             coVerify { mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any()) }
             // Click should be removed from message on failure
             message.isClickAvailable("click-id") shouldBe true
+        }
+
+        test("a failed click can be sent again, and is not sent once it has succeeded") {
+            // Given
+            val message = mocks.createInAppMessage()
+            var attempts = 0
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-a", any())
+            } answers {
+                attempts++
+                if (attempts == 1) throw BackendException(500, "Server error")
+            }
+            val click = {
+                val action = InAppMessageClickResult(JSONObject().put("id", "click-a"), mockk())
+                mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+            }
+
+            // When / Then
+            click()
+            awaitIO()
+            attempts shouldBe 1
+
+            click()
+            awaitIO()
+            attempts shouldBe 2
+
+            click()
+            awaitIO()
+            attempts shouldBe 2
+        }
+
+        test("concurrent clicks with the same click ID are sent once, as the first click") {
+            // Given
+            val sentFirstClickFlags = ConcurrentHashMap<String, Queue<Boolean>>()
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any())
+            } coAnswers {
+                sentFirstClickFlags.getOrPut(arg(3)) { ConcurrentLinkedQueue() }.add(arg(5))
+            }
+            val messageIds = (1..200).map { "message-$it" }
+
+            // When
+            messageIds.forEach { mocks.raceClicks(it, "click-$it", "click-$it") }
+
+            // Then
+            sentFirstClickFlags.mapValues { it.value.toList() } shouldBe messageIds.associateWith { listOf(true) }
+        }
+
+        test("concurrent clicks with different click IDs are each sent, only one as the first click") {
+            // Given
+            val sentClicks = ConcurrentHashMap<String, Queue<Pair<String, Boolean>>>()
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any())
+            } coAnswers {
+                sentClicks.getOrPut(arg(3)) { ConcurrentLinkedQueue() }.add(arg<String>(4) to arg<Boolean>(5))
+            }
+            val messageIds = (1..3000).map { "message-$it" }
+
+            // When
+            messageIds.forEach { mocks.raceClicks(it, "$it-a", "$it-b") }
+
+            // Then
+            sentClicks.mapValues { (_, clicks) -> clicks.map { it.first }.sorted() } shouldBe
+                messageIds.associateWith { listOf("$it-a", "$it-b") }
+            sentClicks.mapValues { (_, clicks) -> clicks.count { it.second } } shouldBe messageIds.associateWith { 1 }
+        }
+
+        test("click IDs can be read while clicks are changing them") {
+            // Given
+            val savedMessage = InAppMessage("message-id", setOf("click-a", "click-b"), false, InAppMessageRedisplayStats(mocks.time), mocks.time)
+
+            listOf(mocks.createInAppMessage(), savedMessage).forEach { message ->
+                (1..50).forEach { message.addClickId("existing-$it") }
+                val changing = CountDownLatch(1)
+                val readsDone = AtomicBoolean(false)
+                val clickError = AtomicReference<Throwable?>()
+                val clicks =
+                    thread {
+                        runCatching {
+                            while (!readsDone.get()) {
+                                message.addClickId("click-new")
+                                message.removeClickId("click-new")
+                                changing.countDown()
+                            }
+                        }.onFailure { clickError.set(it) }
+                    }
+
+                // When / Then
+                try {
+                    changing.await(5, TimeUnit.SECONDS) shouldBe true
+                    shouldNotThrowAny {
+                        repeat(20_000) { message.clickedClickIds.toString() }
+                    }
+                } finally {
+                    readsDone.set(true)
+                    clicks.join(5_000)
+                }
+                clicks.isAlive shouldBe false
+                clickError.get() shouldBe null
+            }
         }
     }
 
