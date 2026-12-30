@@ -1141,6 +1141,7 @@ internal class InAppMessagesManager(
 
             // Never count multiple clicks for the same click UUID unless that click is from an IAM with redisplay
             if (!clickAvailableByRedisplay && clickedClickIds.contains(clickId)) {
+                Logging.verbose("InAppMessagesManager: Already sent click for id: $clickId")
                 return false
             }
 

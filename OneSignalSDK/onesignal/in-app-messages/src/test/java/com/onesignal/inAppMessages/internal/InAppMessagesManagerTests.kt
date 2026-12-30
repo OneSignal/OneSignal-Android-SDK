@@ -58,8 +58,11 @@ import org.json.JSONObject
 import java.util.Queue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.reflect.full.memberProperties
 import kotlin.reflect.jvm.isAccessible
@@ -228,6 +231,19 @@ private class Mocks {
         jwtTokenStore,
         identityVerificationService,
     )
+
+    fun raceClicks(messageId: String, vararg clickIds: String) {
+        val message = createInAppMessage(id = messageId)
+        val startTogether = CyclicBarrier(clickIds.size)
+        clickIds
+            .map { clickId ->
+                val action = InAppMessageClickResult(JSONObject().put("id", clickId), mockk())
+                thread {
+                    startTogether.await()
+                    inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+                }
+            }.forEach { it.join() }
+    }
 }
 
 class InAppMessagesManagerTests : FunSpec({
@@ -971,6 +987,35 @@ class InAppMessagesManagerTests : FunSpec({
             message.isClickAvailable("click-id") shouldBe true
         }
 
+        test("a failed click can be sent again, and is not sent once it has succeeded") {
+            // Given
+            val message = mocks.createInAppMessage()
+            var attempts = 0
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-a", any())
+            } answers {
+                attempts++
+                if (attempts == 1) throw BackendException(500, "Server error")
+            }
+            val click = {
+                val action = InAppMessageClickResult(JSONObject().put("id", "click-a"), mockk())
+                mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
+            }
+
+            // When / Then
+            click()
+            awaitIO()
+            attempts shouldBe 1
+
+            click()
+            awaitIO()
+            attempts shouldBe 2
+
+            click()
+            awaitIO()
+            attempts shouldBe 2
+        }
+
         test("concurrent clicks with the same click ID are sent once, as the first click") {
             // Given
             val sentFirstClickFlags = ConcurrentHashMap<String, Queue<Boolean>>()
@@ -982,20 +1027,29 @@ class InAppMessagesManagerTests : FunSpec({
             val messageIds = (1..200).map { "message-$it" }
 
             // When
-            messageIds.forEach { messageId ->
-                val message = mocks.createInAppMessage(id = messageId)
-                val startTogether = CyclicBarrier(2)
-                List(2) {
-                    val action = InAppMessageClickResult(JSONObject().put("id", "click-$messageId"), mockk())
-                    thread {
-                        startTogether.await()
-                        mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
-                    }
-                }.forEach { it.join() }
-            }
+            messageIds.forEach { mocks.raceClicks(it, "click-$it", "click-$it") }
 
             // Then
             sentFirstClickFlags.mapValues { it.value.toList() } shouldBe messageIds.associateWith { listOf(true) }
+        }
+
+        test("concurrent clicks with different click IDs are each sent, only one as the first click") {
+            // Given
+            val sentClicks = ConcurrentHashMap<String, Queue<Pair<String, Boolean>>>()
+            coEvery {
+                mocks.backend.sendIAMClick(any(), any(), any(), any(), any(), any())
+            } coAnswers {
+                sentClicks.getOrPut(arg(3)) { ConcurrentLinkedQueue() }.add(arg<String>(4) to arg<Boolean>(5))
+            }
+            val messageIds = (1..3000).map { "message-$it" }
+
+            // When
+            messageIds.forEach { mocks.raceClicks(it, "$it-a", "$it-b") }
+
+            // Then
+            sentClicks.mapValues { (_, clicks) -> clicks.map { it.first }.sorted() } shouldBe
+                messageIds.associateWith { listOf("$it-a", "$it-b") }
+            sentClicks.mapValues { (_, clicks) -> clicks.count { it.second } } shouldBe messageIds.associateWith { 1 }
         }
 
         test("click IDs can be read while clicks are changing them") {
@@ -1004,38 +1058,33 @@ class InAppMessagesManagerTests : FunSpec({
 
             listOf(mocks.createInAppMessage(), savedMessage).forEach { message ->
                 (1..50).forEach { message.addClickId("existing-$it") }
-                val clicksDone = AtomicBoolean(false)
+                val changing = CountDownLatch(1)
+                val readsDone = AtomicBoolean(false)
+                val clickError = AtomicReference<Throwable?>()
                 val clicks =
                     thread {
-                        repeat(20_000) {
-                            message.addClickId("click-$it")
-                            message.removeClickId("click-$it")
-                        }
-                        clicksDone.set(true)
+                        runCatching {
+                            while (!readsDone.get()) {
+                                message.addClickId("click-new")
+                                message.removeClickId("click-new")
+                                changing.countDown()
+                            }
+                        }.onFailure { clickError.set(it) }
                     }
 
                 // When / Then
-                shouldNotThrowAny {
-                    while (!clicksDone.get()) message.clickedClickIds.toString()
+                try {
+                    changing.await(5, TimeUnit.SECONDS) shouldBe true
+                    shouldNotThrowAny {
+                        repeat(20_000) { message.clickedClickIds.toString() }
+                    }
+                } finally {
+                    readsDone.set(true)
+                    clicks.join(5_000)
                 }
-                clicks.join()
+                clicks.isAlive shouldBe false
+                clickError.get() shouldBe null
             }
-        }
-
-        test("different click IDs on the same message are each sent, only one as the first click") {
-            // Given
-            val message = mocks.createInAppMessage()
-
-            // When
-            listOf("click-a", "click-b").forEach { clickId ->
-                val action = InAppMessageClickResult(JSONObject().put("id", clickId), mockk())
-                mocks.inAppMessagesManager.onMessageActionOccurredOnMessage(message, action)
-            }
-            awaitIO()
-
-            // Then
-            coVerify(exactly = 1) { mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-a", true) }
-            coVerify(exactly = 1) { mocks.backend.sendIAMClick(any(), any(), any(), any(), "click-b", false) }
         }
     }
 
