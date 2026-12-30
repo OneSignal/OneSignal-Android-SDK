@@ -1,11 +1,16 @@
 package com.onesignal.user.internal
 
+import com.onesignal.common.modeling.ModelChangeTags
+import com.onesignal.common.modeling.ModelChangedArgs
 import com.onesignal.core.internal.language.ILanguageContext
 import com.onesignal.debug.LogLevel
 import com.onesignal.debug.internal.logging.Logging
 import com.onesignal.mocks.MockHelper
+import com.onesignal.user.internal.backend.IdentityConstants
 import com.onesignal.user.internal.subscriptions.ISubscriptionManager
 import com.onesignal.user.internal.subscriptions.SubscriptionList
+import com.onesignal.user.state.IUserStateObserver
+import com.onesignal.user.state.UserChangedState
 import io.kotest.assertions.throwables.shouldNotThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.equals.shouldBeEqual
@@ -266,5 +271,32 @@ class UserManagerTests : FunSpec({
                 },
             )
         }
+    }
+
+    test("observer gets empty ids on logout, then the ids of the next login") {
+        val identityModelStore =
+            MockHelper.identityModelStore {
+                it.onesignalId = "local-placeholder"
+                it.externalId = "next-user"
+            }
+        val userManager =
+            UserManager(mockk<ISubscriptionManager>(), identityModelStore, MockHelper.propertiesModelStore(), MockHelper.customEventController(), MockHelper.languageContext())
+        val states = mutableListOf<Pair<String, String>>()
+        userManager.addObserver(
+            object : IUserStateObserver {
+                override fun onUserStateChange(state: UserChangedState) {
+                    states.add(state.current.onesignalId to state.current.externalId)
+                }
+            },
+        )
+
+        userManager.notifyLoggedOut()
+        val onesignalIdKey = IdentityConstants.ONESIGNAL_ID
+        userManager.onModelUpdated(
+            ModelChangedArgs(identityModelStore.model, onesignalIdKey, onesignalIdKey, "local-placeholder", "next-onesignal-id"),
+            ModelChangeTags.HYDRATE,
+        )
+
+        states shouldBe listOf("" to "", "next-onesignal-id" to "next-user")
     }
 })

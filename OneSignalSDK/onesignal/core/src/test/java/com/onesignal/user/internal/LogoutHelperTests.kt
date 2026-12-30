@@ -11,6 +11,7 @@ import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
 import com.onesignal.user.internal.subscriptions.SubscriptionType
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -29,7 +30,10 @@ class LogoutHelperTests : FunSpec({
     val externalId = "current-user"
     val onesignalId = "current-onesignal-id"
 
+    val notifyLoggedOut = mockk<() -> Unit>(relaxed = true)
+
     beforeEach {
+        clearMocks(notifyLoggedOut)
         Logging.logLevel = LogLevel.NONE
     }
 
@@ -58,15 +62,17 @@ class LogoutHelperTests : FunSpec({
                     every { ivBehaviorActive } returns false
                 },
                 lock = logoutLock,
+                notifyLoggedOut = notifyLoggedOut,
             )
 
         // When
         val context = logoutHelper.switchUser()
-        if (context != null) logoutHelper.enqueueLogout(context)
+        if (context != null) logoutHelper.completeLogout(context)
 
         // Then - should return early without any operations
         verify(exactly = 0) { mockUserSwitcher.createAndSwitchToNewUser() }
         verify(exactly = 0) { mockOperationRepo.enqueue(any()) }
+        verify(exactly = 0) { notifyLoggedOut() }
     }
 
     test("logout with external id creates new user and enqueues operation") {
@@ -94,11 +100,12 @@ class LogoutHelperTests : FunSpec({
                     every { ivBehaviorActive } returns false
                 },
                 lock = logoutLock,
+                notifyLoggedOut = notifyLoggedOut,
             )
 
         // When
         val context = logoutHelper.switchUser()
-        if (context != null) logoutHelper.enqueueLogout(context)
+        if (context != null) logoutHelper.completeLogout(context)
 
         // Then - should create new user and enqueue login operation for device-scoped user
         verify(exactly = 1) { mockUserSwitcher.createAndSwitchToNewUser() }
@@ -112,6 +119,7 @@ class LogoutHelperTests : FunSpec({
                 },
             )
         }
+        verify(exactly = 0) { notifyLoggedOut() }
     }
 
     test("logout operations happen in correct order") {
@@ -139,11 +147,12 @@ class LogoutHelperTests : FunSpec({
                     every { ivBehaviorActive } returns false
                 },
                 lock = logoutLock,
+                notifyLoggedOut = notifyLoggedOut,
             )
 
         // When
         val context = logoutHelper.switchUser()
-        if (context != null) logoutHelper.enqueueLogout(context)
+        if (context != null) logoutHelper.completeLogout(context)
 
         // Then - operations should happen in the correct order
         verifyOrder {
@@ -177,6 +186,7 @@ class LogoutHelperTests : FunSpec({
                     every { ivBehaviorActive } returns false
                 },
                 lock = logoutLock,
+                notifyLoggedOut = notifyLoggedOut,
             )
 
         // When - call logout multiple times concurrently
@@ -184,7 +194,7 @@ class LogoutHelperTests : FunSpec({
             (1..10).map {
                 Thread {
                     val context = logoutHelper.switchUser()
-                    if (context != null) logoutHelper.enqueueLogout(context)
+                    if (context != null) logoutHelper.completeLogout(context)
                 }
             }
 
@@ -194,6 +204,35 @@ class LogoutHelperTests : FunSpec({
         // Then - due to synchronization, operations should complete properly
         verify(atLeast = 1) { mockUserSwitcher.createAndSwitchToNewUser() }
         verify(atLeast = 1) { mockOperationRepo.enqueue(any()) }
+    }
+
+    listOf(externalId to 1, null to 0).forEach { (currentExternalId, expectedNotifications) ->
+        test("IV logout with external id $currentExternalId notifies $expectedNotifications times and enqueues nothing") {
+            val lock = Any()
+            val operationRepo = mockk<IOperationRepo>(relaxed = true)
+            var notifiedUnderLock = false
+            every { notifyLoggedOut() } answers { notifiedUnderLock = Thread.holdsLock(lock) }
+            val logoutHelper =
+                LogoutHelper(
+                    identityModelStore = MockHelper.identityModelStore { it.externalId = currentExternalId },
+                    userSwitcher = mockk(relaxed = true),
+                    operationRepo = operationRepo,
+                    configModel = mockk { every { pushSubscriptionId } returns null },
+                    subscriptionModelStore = mockk(relaxed = true),
+                    identityVerificationService = mockk {
+                        every { newCodePathsRun } returns true
+                        every { ivBehaviorActive } returns true
+                    },
+                    lock = lock,
+                    notifyLoggedOut = notifyLoggedOut,
+                )
+
+            logoutHelper.switchUser()?.let { logoutHelper.completeLogout(it) }
+
+            verify(exactly = expectedNotifications) { notifyLoggedOut() }
+            verify(exactly = 0) { operationRepo.enqueue(any()) }
+            notifiedUnderLock shouldBe false
+        }
     }
 
     test("switchUserIv marks current push sub as internally disabled before switching users") {

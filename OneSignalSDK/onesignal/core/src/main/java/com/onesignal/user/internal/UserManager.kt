@@ -254,4 +254,20 @@ internal open class UserManager(
             }
         }
     }
+
+    /**
+     * Tells observers that no user is logged in, for a logout that never gets a backend-assigned ID.
+     * It can run inside the app's own logout call, so an observer that throws must not fail that call.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    fun notifyLoggedOut() {
+        val state = UserChangedState(UserState("", ""))
+        changeHandlersNotifier.fire {
+            try {
+                it.onUserStateChange(state)
+            } catch (e: Exception) {
+                Logging.error("A user state observer threw on logout", e)
+            }
+        }
+    }
 }
