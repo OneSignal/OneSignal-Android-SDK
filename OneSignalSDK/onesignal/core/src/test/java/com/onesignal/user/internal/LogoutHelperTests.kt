@@ -295,6 +295,7 @@ class LogoutHelperTests : FunSpec({
     fun logoutWithLostPushModel(
         replacement: SubscriptionModel?,
         configId: String = "lost-id",
+        expectedConfigId: String = configId,
     ): List<UpdateSubscriptionOperation> {
         val subscriptionModelStore = SubscriptionModelStore(MockPreferencesService())
         replacement?.let { subscriptionModelStore.add(it, ModelChangeTags.NO_PROPOGATE) }
@@ -307,6 +308,7 @@ class LogoutHelperTests : FunSpec({
 
         switchUserIv(mockk(relaxed = true), subscriptionModelStore, configModelStore.model, ivBehaviorActive = true)
 
+        configModelStore.model.pushSubscriptionId shouldBe expectedConfigId
         val updates = enqueued.map { it as UpdateSubscriptionOperation }
         updates.forEach {
             it.onesignalId shouldBe onesignalId
@@ -336,8 +338,11 @@ class LogoutHelperTests : FunSpec({
         updates.last().address shouldBe "token"
     }
 
-    test("switchUserIv only disables a replacement the backend already created") {
-        logoutWithLostPushModel(replacementPush("replacement-id")).map { it.subscriptionId } shouldBe listOf("replacement-id")
+    test("switchUserIv disables both a replacement the backend already created and the subscription it replaced") {
+        val updates = logoutWithLostPushModel(replacementPush("replacement-id"), expectedConfigId = "replacement-id")
+
+        updates.map { it.subscriptionId } shouldBe listOf("replacement-id", "lost-id")
+        updates.map { it.address } shouldBe listOf("token", "")
     }
 
     test("switchUserIv sends nothing for a lost push model the backend never had") {

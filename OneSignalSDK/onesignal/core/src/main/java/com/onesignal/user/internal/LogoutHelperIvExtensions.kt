@@ -46,7 +46,7 @@ internal fun switchUserIv(
         if (pushSubscription != null) {
             pushSubscription.isDisabledInternally = true
         } else {
-            disableLostPushSubscription(subscriptionModelStore, pushSubId)
+            disableLostPushSubscription(subscriptionModelStore, configModel, pushSubId)
         }
     }
     userSwitcher.createAndSwitchToNewUser(suppressBackendOperation = true)
@@ -54,26 +54,31 @@ internal fun switchUserIv(
 }
 
 /**
- * Unsubscribes the device when the store has no model for the config's push subscription. A
- * replacement the backend already created is the device's live subscription. Otherwise the lost one
- * still is, and a replacement whose create is queued must not go out enabled either.
+ * Unsubscribes the device when the store has no model for the config's push subscription. The
+ * backend can hold both that subscription and its replacement, so both are disabled.
  */
 private fun disableLostPushSubscription(
     subscriptionModelStore: SubscriptionModelStore,
+    configModel: ConfigModel,
     lostSubscriptionId: String,
 ) {
     val replacement = subscriptionModelStore.list().firstOrNull { it.type == SubscriptionType.PUSH }
     replacement?.isDisabledInternally = true
 
-    val isReplacementOnBackend = replacement != null && !IDManager.isLocalId(replacement.id)
-    if (isReplacementOnBackend || IDManager.isLocalId(lostSubscriptionId)) return
+    // The backend never had a subscription with a local id.
+    if (IDManager.isLocalId(lostSubscriptionId)) return
+
+    // Only a replacement with a token of its own gets a backend id, and it stays the device's
+    // subscription. That token must not be sent for the lost one.
+    val createdReplacement = replacement?.takeUnless { IDManager.isLocalId(it.id) }
+    if (createdReplacement != null) configModel.pushSubscriptionId = createdReplacement.id
 
     val lostSubscription =
         SubscriptionModel().apply {
             id = lostSubscriptionId
             type = SubscriptionType.PUSH
             optedIn = replacement?.optedIn ?: true
-            address = replacement?.address ?: ""
+            address = if (createdReplacement == null) replacement?.address ?: "" else ""
             status = replacement?.status ?: SubscriptionStatus.NO_PERMISSION
         }
     subscriptionModelStore.add(lostSubscription, ModelChangeTags.HYDRATE)

@@ -874,6 +874,7 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         response.result shouldBe ExecutionResult.SUCCESS
         response.operations shouldBe null
+        response.idTranslations shouldBe mapOf("local-replacement" to existingSubscriptionId1)
         harness.pushModel.id shouldBe existingSubscriptionId1
         harness.pushModel.optedIn shouldBe true
         harness.configModelStore.model.pushSubscriptionId shouldBe existingSubscriptionId1
@@ -947,7 +948,8 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        val update = response.operations!!.single() as UpdateSubscriptionOperation
+        response.operations shouldBe null
+        val update = harness.enqueued.single() as UpdateSubscriptionOperation
         update.subscriptionId shouldBe existingSubscriptionId1
         update.address shouldBe "new-token"
         update.enabled shouldBe true
@@ -959,7 +961,8 @@ class RefreshUserOperationExecutorTests : FunSpec({
 
         val response = harness.executor.execute(refreshOperations)
 
-        val update = response.operations!!.single() as UpdateSubscriptionOperation
+        response.operations shouldBe null
+        val update = harness.enqueued.single() as UpdateSubscriptionOperation
         update.enabled shouldBe false
         update.status shouldBe SubscriptionStatus.NO_PERMISSION
     }
@@ -990,7 +993,12 @@ class RefreshUserOperationExecutorTests : FunSpec({
         Logging.logLevel = LogLevel.NONE
         val harness = buildLostPushModelHarness(serverPush(1), replacementPush(id = remoteSubscriptionId1))
 
-        harness.executor.execute(refreshOperations)
+        val response = harness.executor.execute(refreshOperations)
+
+        val retire = response.operations!!.single() as UpdateSubscriptionOperation
+        retire.subscriptionId shouldBe existingSubscriptionId1
+        retire.enabled shouldBe false
+        retire.status shouldBe SubscriptionStatus.UNSUBSCRIBE
 
         harness.pushModel.id shouldBe remoteSubscriptionId1
         harness.configModelStore.model.pushSubscriptionId shouldBe remoteSubscriptionId1
