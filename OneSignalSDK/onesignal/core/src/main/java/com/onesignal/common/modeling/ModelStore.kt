@@ -39,6 +39,9 @@ abstract class ModelStore<TModel>(
     private val models: MutableList<TModel> = mutableListOf()
     private var hasLoadedFromCache = false
 
+    @Volatile
+    private var holdPersist = false
+
     override fun add(
         model: TModel,
         tag: String,
@@ -103,34 +106,23 @@ abstract class ModelStore<TModel>(
     ) = replaceAll(models, removedTag = tag, addedTag = tag)
 
     /**
-     * Replaces all models, with separate tags for the removed and the added models.
-     *
-     * The store is persisted once, with the new models in place. Preferences are written in the
-     * background, so a persisted intermediate empty list could be what is left on disk if the
-     * process is killed.
+     * Persists once, with the new models in place. A persisted empty list could otherwise be what is
+     * left on disk if the process is killed.
      */
     open fun replaceAll(
         models: List<TModel>,
         removedTag: String,
         addedTag: String,
     ) {
-        val newModels = models.associateBy { it.id }.values.toList()
-        val oldModels: List<TModel>
         synchronized(this.models) {
-            oldModels = this.models.toList()
-            oldModels.forEach { it.unsubscribe(this) }
-
-            this.models.clear()
-            this.models.addAll(newModels)
-            newModels.forEach { it.subscribe(this) }
-
-            persist()
-        }
-        for (item in oldModels) {
-            changeSubscription.fire { it.onModelRemoved(item, removedTag) }
-        }
-        for (item in newModels) {
-            changeSubscription.fire { it.onModelAdded(item, addedTag) }
+            holdPersist = true
+            try {
+                clear(removedTag)
+                models.forEach { add(it, addedTag) }
+            } finally {
+                holdPersist = false
+                persist()
+            }
         }
     }
 
@@ -230,6 +222,7 @@ abstract class ModelStore<TModel>(
      * This is primarily to address operations which can enqueue before load() is called.
      */
     fun persist() {
+        if (holdPersist) return
         if (name == null || _prefs == null || !hasLoadedFromCache) {
             return
         }
