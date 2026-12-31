@@ -48,6 +48,12 @@ interface IOperationRepo {
      */
     fun <T : Operation> containsInstanceOf(type: KClass<T>): Boolean
 
+    /**
+     * Drops the queued creates and updates for a subscription the device no longer uses, including
+     * any that are executing now and would otherwise be retried.
+     */
+    fun removeSubscriptionOperations(subscriptionId: String)
+
     suspend fun awaitInitialized()
 
     fun forceExecuteOperations()

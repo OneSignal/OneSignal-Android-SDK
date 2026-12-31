@@ -39,6 +39,9 @@ abstract class ModelStore<TModel>(
     private val models: MutableList<TModel> = mutableListOf()
     private var hasLoadedFromCache = false
 
+    @Volatile
+    private var holdPersist = false
+
     override fun add(
         model: TModel,
         tag: String,
@@ -100,12 +103,25 @@ abstract class ModelStore<TModel>(
     override fun replaceAll(
         models: List<TModel>,
         tag: String,
-    ) {
-        synchronized(models) {
-            clear(tag)
+    ) = replaceAll(models, removedTag = tag, addedTag = tag)
 
-            for (model in models) {
-                add(model, tag)
+    /**
+     * Persists once, with the new models in place. A persisted empty list could otherwise be what is
+     * left on disk if the process is killed.
+     */
+    open fun replaceAll(
+        models: List<TModel>,
+        removedTag: String,
+        addedTag: String,
+    ) {
+        synchronized(this.models) {
+            holdPersist = true
+            try {
+                clear(removedTag)
+                models.forEach { add(it, addedTag) }
+            } finally {
+                holdPersist = false
+                persist()
             }
         }
     }
@@ -206,6 +222,7 @@ abstract class ModelStore<TModel>(
      * This is primarily to address operations which can enqueue before load() is called.
      */
     fun persist() {
+        if (holdPersist) return
         if (name == null || _prefs == null || !hasLoadedFromCache) {
             return
         }

@@ -1,7 +1,12 @@
 package com.onesignal.user.internal
 
+import com.onesignal.common.IDManager
+import com.onesignal.common.modeling.ModelChangeTags
 import com.onesignal.core.internal.config.ConfigModel
+import com.onesignal.user.internal.subscriptions.SubscriptionModel
 import com.onesignal.user.internal.subscriptions.SubscriptionModelStore
+import com.onesignal.user.internal.subscriptions.SubscriptionStatus
+import com.onesignal.user.internal.subscriptions.SubscriptionType
 
 /**
  * IV-specific behavior for [LogoutHelper]. The base-class call site dispatches via
@@ -37,8 +42,45 @@ internal fun switchUserIv(
     if (!ivBehaviorActive) return false
 
     configModel.pushSubscriptionId?.let { pushSubId ->
-        subscriptionModelStore.get(pushSubId)?.let { it.isDisabledInternally = true }
+        val pushSubscription = subscriptionModelStore.get(pushSubId)
+        if (pushSubscription != null) {
+            pushSubscription.isDisabledInternally = true
+        } else {
+            disableLostPushSubscription(subscriptionModelStore, configModel, pushSubId)
+        }
     }
     userSwitcher.createAndSwitchToNewUser(suppressBackendOperation = true)
     return true
+}
+
+/**
+ * Unsubscribes the device when the store has no model for the config's push subscription. The
+ * backend can hold both that subscription and its replacement, so both are disabled.
+ */
+private fun disableLostPushSubscription(
+    subscriptionModelStore: SubscriptionModelStore,
+    configModel: ConfigModel,
+    lostSubscriptionId: String,
+) {
+    val replacement = subscriptionModelStore.list().firstOrNull { it.type == SubscriptionType.PUSH }
+    replacement?.isDisabledInternally = true
+
+    // The backend never had a subscription with a local id.
+    if (IDManager.isLocalId(lostSubscriptionId)) return
+
+    // Only a replacement with a token of its own gets a backend id, and it stays the device's
+    // subscription. That token must not be sent for the lost one.
+    val createdReplacement = replacement?.takeUnless { IDManager.isLocalId(it.id) }
+    if (createdReplacement != null) configModel.pushSubscriptionId = createdReplacement.id
+
+    val lostSubscription =
+        SubscriptionModel().apply {
+            id = lostSubscriptionId
+            type = SubscriptionType.PUSH
+            optedIn = replacement?.optedIn ?: true
+            address = if (createdReplacement == null) replacement?.address ?: "" else ""
+            status = replacement?.status ?: SubscriptionStatus.NO_PERMISSION
+        }
+    subscriptionModelStore.add(lostSubscription, ModelChangeTags.HYDRATE)
+    lostSubscription.isDisabledInternally = true
 }
